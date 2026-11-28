@@ -1,5 +1,6 @@
 package app.hear.companion
 
+import androidx.core.net.toUri
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
@@ -56,7 +57,7 @@ class HearApiClient(private val prefs: HearPrefs) {
       if (trimmed.startsWith("/api/audio/")) {
         resolveUrl(trimmed)
       } else if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
-        val uri = android.net.Uri.parse(trimmed)
+        val uri = trimmed.toUri()
         if (!HearPrefs.isSameOrigin(uri, prefs.serverUrl)) return null
         val path = uri.path ?: return null
         if (!path.startsWith("/api/audio/")) return null

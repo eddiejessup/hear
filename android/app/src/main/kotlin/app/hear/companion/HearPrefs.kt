@@ -3,6 +3,8 @@ package app.hear.companion
 import android.content.Context
 import android.content.SharedPreferences
 import android.net.Uri
+import androidx.core.content.edit
+import androidx.core.net.toUri
 import java.util.UUID
 
 class HearPrefs(context: Context) {
@@ -12,19 +14,19 @@ class HearPrefs(context: Context) {
   var serverUrl: String
     get() = normalizeUrl(prefs.getString(KEY_SERVER_URL, DEFAULT_SERVER_URL) ?: DEFAULT_SERVER_URL)
     set(value) {
-      prefs.edit().putString(KEY_SERVER_URL, normalizeUrl(value)).apply()
+      prefs.edit { putString(KEY_SERVER_URL, normalizeUrl(value)) }
     }
 
   var authToken: String
     get() = prefs.getString(KEY_AUTH_TOKEN, "")?.trim().orEmpty()
     set(value) {
-      prefs.edit().putString(KEY_AUTH_TOKEN, value.trim()).apply()
+      prefs.edit { putString(KEY_AUTH_TOKEN, value.trim()) }
     }
 
   var tokenSetByUser: Boolean
     get() = prefs.getBoolean(KEY_TOKEN_SET_BY_USER, false)
     set(value) {
-      prefs.edit().putBoolean(KEY_TOKEN_SET_BY_USER, value).apply()
+      prefs.edit { putBoolean(KEY_TOKEN_SET_BY_USER, value) }
     }
 
   var clientId: String
@@ -32,38 +34,38 @@ class HearPrefs(context: Context) {
       val existing = prefs.getString(KEY_CLIENT_ID, null)?.trim()
       if (!existing.isNullOrEmpty()) return existing
       val generated = UUID.randomUUID().toString().replace("-", "").take(12)
-      prefs.edit().putString(KEY_CLIENT_ID, generated).apply()
+      prefs.edit { putString(KEY_CLIENT_ID, generated) }
       return generated
     }
     set(value) {
       val clean = value.trim()
       if (clean.isNotEmpty()) {
-        prefs.edit().putString(KEY_CLIENT_ID, clean).apply()
+        prefs.edit { putString(KEY_CLIENT_ID, clean) }
       }
     }
 
   var profileId: String
     get() = prefs.getString(KEY_PROFILE_ID, "")?.trim().orEmpty()
     set(value) {
-      prefs.edit().putString(KEY_PROFILE_ID, value.trim()).apply()
+      prefs.edit { putString(KEY_PROFILE_ID, value.trim()) }
     }
 
   var autoTriggerEnabled: Boolean
     get() = prefs.getBoolean(KEY_AUTO_TRIGGER, false)
     set(value) {
-      prefs.edit().putBoolean(KEY_AUTO_TRIGGER, value).apply()
+      prefs.edit { putBoolean(KEY_AUTO_TRIGGER, value) }
     }
 
   var selectedLensId: String
     get() = prefs.getString(KEY_SELECTED_LENS_ID, "")?.trim().orEmpty()
     set(value) {
-      prefs.edit().putString(KEY_SELECTED_LENS_ID, value.trim()).apply()
+      prefs.edit { putString(KEY_SELECTED_LENS_ID, value.trim()) }
     }
 
   var playbackSpeed: Float
     get() = prefs.getFloat(KEY_PLAYBACK_SPEED, 1.0f).coerceIn(0.5f, 2.5f)
     set(value) {
-      prefs.edit().putFloat(KEY_PLAYBACK_SPEED, value.coerceIn(0.5f, 2.5f)).apply()
+      prefs.edit { putFloat(KEY_PLAYBACK_SPEED, value.coerceIn(0.5f, 2.5f)) }
     }
 
   fun updateSession(
@@ -73,7 +75,7 @@ class HearPrefs(context: Context) {
     autoTrigger: Boolean,
     selectedLensId: String?,
   ) {
-    prefs.edit().apply {
+    prefs.edit {
       if (!token.isNullOrBlank()) {
         putString(KEY_AUTH_TOKEN, token.trim())
       }
@@ -83,7 +85,6 @@ class HearPrefs(context: Context) {
       putString(KEY_PROFILE_ID, profileId.orEmpty().trim())
       putBoolean(KEY_AUTO_TRIGGER, autoTrigger)
       putString(KEY_SELECTED_LENS_ID, selectedLensId.orEmpty().trim())
-      apply()
     }
   }
 
@@ -125,7 +126,7 @@ class HearPrefs(context: Context) {
 
     fun isSameOrigin(candidate: Uri?, referenceUrl: String): Boolean {
       if (candidate == null) return false
-      val ref = Uri.parse(normalizeUrl(referenceUrl))
+      val ref = normalizeUrl(referenceUrl).toUri()
       val candScheme = candidate.scheme?.lowercase() ?: return false
       val refScheme = ref.scheme?.lowercase() ?: return false
       val candHost = candidate.host?.lowercase() ?: return false
@@ -137,7 +138,7 @@ class HearPrefs(context: Context) {
 
     fun isSameOrigin(candidateUrl: String?, referenceUrl: String): Boolean {
       if (candidateUrl.isNullOrBlank()) return false
-      return isSameOrigin(Uri.parse(candidateUrl), referenceUrl)
+      return isSameOrigin(candidateUrl.toUri(), referenceUrl)
     }
 
     private fun effectivePort(scheme: String, port: Int): Int {

@@ -102,4 +102,26 @@ elif command -v uv >/dev/null 2>&1 && uv run pytest --version >/dev/null 2>&1; t
   uv run pytest -v
 fi
 
+ANDROID_CHANGED=0
+if [[ "${1:-}" == "--android" ]]; then
+  ANDROID_CHANGED=1
+elif [[ -d "android" ]] && command -v git >/dev/null 2>&1; then
+  if git diff --cached --name-only 2>/dev/null | grep -q '^android/' ||
+    git diff --name-only 2>/dev/null | grep -q '^android/'; then
+    ANDROID_CHANGED=1
+  fi
+fi
+
+if [[ "$ANDROID_CHANGED" -eq 1 && -x "android/gradlew" ]]; then
+  if [[ -z "${JAVA_HOME:-}" && -d "/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home" ]]; then
+    export JAVA_HOME="/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home"
+  fi
+  if [[ -f "android/local.properties" || -n "${ANDROID_HOME:-}" || -d "$HOME/Library/Android/sdk" ]]; then
+    echo "▸ Running Android checks (lintDebug)..."
+    (cd android && ./gradlew --quiet lintDebug)
+  else
+    echo "⚠ Android SDK not found — skipping android/ lintDebug"
+  fi
+fi
+
 echo "✓ All static analysis checks passed."
