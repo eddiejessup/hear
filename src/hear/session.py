@@ -639,7 +639,7 @@ class WalkSession:
             return (
                 f"{header}"
                 f"Selected Lens ({lens.name}): {lens.prompt}\n\n"
-                "Narrate an insightful historical segment about this location "
+                "Narrate an insightful segment about this location "
                 "through the selected lens."
             )
 
@@ -649,7 +649,7 @@ class WalkSession:
             "Candidate Lenses:\n"
             f"{lens_lines}\n\n"
             "Choose the single candidate lens that yields the sharpest, most verifiable, "
-            "and most illuminating historical segment for this exact location. "
+            "and most illuminating segment for this exact location. "
             "Begin your response with a single line in the exact format:\n"
             "LENS: <lens_id>\n"
             "followed by a blank line and then the spoken narration."
