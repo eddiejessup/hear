@@ -5,7 +5,7 @@ import random
 import re
 import time
 import uuid
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -43,7 +43,12 @@ PAUSE_HOLD_MAX_DISTANCE_METERS = 150.0
 INITIAL_LOCATION_CHAT_GRACE_SECONDS = 15.0
 LOCATION_SAMPLE_MIN_DISTANCE_METERS = 20.0
 LOCATION_SAMPLE_MIN_INTERVAL_SECONDS = 30.0
+MAX_CANDIDATE_LENSES = 3
 _SAFE_ID_RE = re.compile(r"[^a-z0-9_-]+")
+_LENS_HEADER_RE = re.compile(
+    r"^\s*(?:[*_`#>\s]*)LENS(?:\s+ID)?\s*:\s*(.+?)\s*$",
+    re.IGNORECASE,
+)
 _OWNER_PROFILE_PREFIX = "profile:"
 _OWNER_ANON_PREFIX = "anon:"
 
@@ -413,6 +418,7 @@ class WalkSession:
         user_prompt_text: str,
         *,
         device_id: str | None = None,
+        transform_text: Callable[[str], str] | None = None,
     ) -> TurnResult:
         """Run a Gemini text + optional TTS turn and append it to session history."""
         if self._gemini is None:
@@ -437,6 +443,11 @@ class WalkSession:
                 thinking_level=gemini_cfg.thinking_level,
             )
             llm_latency_ms = int((time.monotonic() - t_llm) * 1000)
+
+            if transform_text is not None:
+                transformed_text = transform_text(llm_result.text)
+                if transformed_text != llm_result.text:
+                    llm_result = llm_result.model_copy(update={"text": transformed_text})
 
             t_tts = time.monotonic()
             audio_url = await self._gemini.generate_tts(
@@ -475,7 +486,7 @@ class WalkSession:
         )
 
     @staticmethod
-    def sample_lens(config: AppConfig) -> LensConfig:
+    def sample_lenses(config: AppConfig, max_count: int = MAX_CANDIDATE_LENSES) -> list[LensConfig]:
         all_lenses = config.lenses
         enabled_lenses = [lens for lens in all_lenses if lens.enabled]
         if not enabled_lenses:
@@ -489,7 +500,32 @@ class WalkSession:
                     ),
                 )
             ]
-        return random.choice(enabled_lenses)
+        count = max(1, min(max_count, len(enabled_lenses)))
+        return random.sample(enabled_lenses, count)
+
+    @staticmethod
+    def parse_chosen_lens(raw_text: str, candidates: list[LensConfig]) -> tuple[LensConfig, str]:
+        if not candidates:
+            raise ValueError("candidates must contain at least one lens")
+        stripped = raw_text.strip()
+        first_line, sep, rest = stripped.partition("\n")
+        match = _LENS_HEADER_RE.match(first_line)
+        if not match or not sep:
+            return candidates[0], stripped
+
+        body = rest.strip()
+        if not body:
+            return candidates[0], stripped
+
+        raw_token = match.group(1).strip().strip("`*_\"'()[].,:")
+        token_lower = raw_token.lower()
+        for lens in candidates:
+            if lens.id.lower() == token_lower:
+                return lens, body
+        for lens in candidates:
+            if lens.name.lower() == token_lower:
+                return lens, body
+        return candidates[0], body
 
     def compute_trigger_status(
         self,
@@ -587,17 +623,36 @@ class WalkSession:
         lon: float,
         heading: float | None,
         geo: GeoContext,
-        lens: LensConfig,
+        lenses: list[LensConfig],
     ) -> str:
+        if not lenses:
+            raise ValueError("lenses must contain at least one lens")
         compass = compass_bearing_label(heading)
         heading_str = f" | Heading: {compass}" if compass else ""
-        return (
+        header = (
             f"{format_location_trigger_header(geo.short_label)}\n"
             f"Coordinates: {lat:.5f}, {lon:.5f}{heading_str}\n"
             f"Full address context: {geo.full_address}\n\n"
-            f"Selected Lens ({lens.name}): {lens.prompt}\n\n"
-            "Narrate an insightful historical segment about this location "
-            "through the selected lens."
+        )
+        if len(lenses) == 1:
+            lens = lenses[0]
+            return (
+                f"{header}"
+                f"Selected Lens ({lens.name}): {lens.prompt}\n\n"
+                "Narrate an insightful historical segment about this location "
+                "through the selected lens."
+            )
+
+        lens_lines = "\n".join(f"- {lens.id} ({lens.name}): {lens.prompt}" for lens in lenses)
+        return (
+            f"{header}"
+            "Candidate Lenses:\n"
+            f"{lens_lines}\n\n"
+            "Choose the single candidate lens that yields the sharpest, most verifiable, "
+            "and most illuminating historical segment for this exact location. "
+            "Begin your response with a single line in the exact format:\n"
+            "LENS: <lens_id>\n"
+            "followed by a blank line and then the spoken narration."
         )
 
     @staticmethod
@@ -666,15 +721,27 @@ class WalkSession:
         reason: str | None = "manual",
         device_id: str | None = None,
     ) -> AssistantMessage:
-        lens = self.sample_lens(config)
+        candidate_lenses = self.sample_lenses(config)
+        chosen_lens = candidate_lenses[0]
+
+        def _extract_lens(raw_text: str) -> str:
+            nonlocal chosen_lens
+            chosen_lens, cleaned = self.parse_chosen_lens(raw_text, candidate_lenses)
+            return cleaned
+
         location_prompt = self.build_narration_prompt(
             lat=lat,
             lon=lon,
             heading=heading,
             geo=geo,
-            lens=lens,
+            lenses=candidate_lenses,
         )
-        turn = await self.run_gemini_turn(config, location_prompt, device_id=device_id)
+        turn = await self.run_gemini_turn(
+            config,
+            location_prompt,
+            device_id=device_id,
+            transform_text=_extract_lens if len(candidate_lenses) > 1 else None,
+        )
 
         self.last_trigger_location = TriggerLocation(
             lat=lat,
@@ -688,7 +755,7 @@ class WalkSession:
             config=config,
             turn=turn,
             location=MessageLocation(lat=lat, lon=lon, short_label=geo.short_label),
-            lens=LensSummary(id=lens.id, name=lens.name),
+            lens=LensSummary(id=chosen_lens.id, name=chosen_lens.name),
             reason=reason,
         )
         self.ui_messages.append(msg_record)
@@ -709,7 +776,7 @@ class WalkSession:
             short_label=geo.short_label,
             device_id=device_id,
             reason=reason,
-            lens_id=lens.id,
+            lens_id=chosen_lens.id,
             lat=round(lat, 5),
             lon=round(lon, 5),
         )

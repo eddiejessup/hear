@@ -21,6 +21,7 @@ class FakeGeminiClient:
         self._responses: list[GeminiTextResult | Exception] = list(responses)
         self._audio_url = audio_url
         self.text_calls: list[dict[str, object]] = []
+        self.tts_calls: list[str] = []
 
     async def generate_text(
         self,
@@ -35,6 +36,7 @@ class FakeGeminiClient:
                 "model": model,
                 "enable_google_search": enable_google_search,
                 "thinking_level": thinking_level,
+                "prompt": contents[-1].parts[0].text if contents and contents[-1].parts else "",
             }
         )
         item = self._responses.pop(0)
@@ -49,6 +51,7 @@ class FakeGeminiClient:
         voice_name: str = "Charon",
         style_prompt: str = "",
     ) -> str | None:
+        self.tts_calls.append(text)
         return self._audio_url
 
 

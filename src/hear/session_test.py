@@ -6,7 +6,7 @@ import time
 import pytest
 from fastapi import HTTPException
 
-from hear.models.config import AppConfig, GeminiConfig
+from hear.models.config import AppConfig, GeminiConfig, LensConfig
 from hear.models.gemini import GeminiTextResult
 from hear.models.session import CurrentLocation, TriggerLocation
 from hear.session import (
@@ -35,20 +35,101 @@ def test_identity_sanitization() -> None:
     assert owner_display_tag("anon:dev1") == "dev1"
 
 
-def test_sample_lens_picks_from_enabled_lenses(walk_config: AppConfig) -> None:
+def test_sample_lenses_picks_up_to_three_enabled_lenses(walk_config: AppConfig) -> None:
     session = WalkSession("anon:test")
-    chosen_ids = {session.sample_lens(walk_config).id for _ in range(25)}
-    assert chosen_ids <= {"econ", "pol"}
-    assert "off" not in chosen_ids
+    # walk_config has 2 enabled lenses and 1 disabled -> returns both enabled, never disabled
+    sampled = session.sample_lenses(walk_config)
+    assert len(sampled) == 2
+    assert {lens.id for lens in sampled} == {"econ", "pol"}
+
+    # More than 3 enabled lenses -> caps at 3 distinct enabled lenses
+    five_lenses = AppConfig(
+        lenses=[
+            LensConfig(id=f"lens_{i}", name=f"Lens {i}", enabled=True, prompt=f"Prompt {i}")
+            for i in range(5)
+        ]
+    )
+    sampled_three = session.sample_lenses(five_lenses)
+    assert len(sampled_three) == 3
+    assert len({lens.id for lens in sampled_three}) == 3
 
     # Fallback to all lenses when every configured lens is disabled
     all_disabled = AppConfig(
         lenses=[lens.model_copy(update={"enabled": False}) for lens in walk_config.lenses]
     )
-    assert session.sample_lens(all_disabled).id in {"econ", "pol", "off"}
+    assert {lens.id for lens in session.sample_lenses(all_disabled)} == {"econ", "pol", "off"}
 
     # Fallback to default general_history lens when no lenses are configured
-    assert session.sample_lens(AppConfig()).id == "general_history"
+    fallback = session.sample_lenses(AppConfig())
+    assert [lens.id for lens in fallback] == ["general_history"]
+
+
+def test_narration_turn_parses_chosen_lens_and_strips_header_before_tts(
+    walk_config: AppConfig,
+) -> None:
+    geo = make_geo()
+    fake_gemini = FakeGeminiClient(
+        [
+            GeminiTextResult(
+                text="LENS: pol\n\nBeneath these paving stones lies a political history.",
+                search_queries=[],
+                sources=[],
+            ),
+            GeminiTextResult(
+                text="No header here, just narration.",
+                search_queries=[],
+                sources=[],
+            ),
+            GeminiTextResult(
+                text="LENS: nonexistent_lens\n\nNarration with unknown lens tag.",
+                search_queries=[],
+                sources=[],
+            ),
+        ]
+    )
+    session = WalkSession("anon:test_multi_lens", gemini=fake_gemini)
+
+    # 1. Valid LENS: header selects matching candidate and strips header before TTS & history
+    msg1 = asyncio.run(session.execute_narration_turn(walk_config, 51.5142, -0.0885, None, geo))
+    assert msg1.lens is not None
+    assert msg1.lens.id == "pol"
+    assert msg1.lens.name == "Politics"
+    assert msg1.text == "Beneath these paving stones lies a political history."
+    assert fake_gemini.tts_calls[0] == "Beneath these paving stones lies a political history."
+    assert session.gemini_contents[-1].parts[0].text == msg1.text
+    assert "Candidate Lenses:" in str(fake_gemini.text_calls[0]["prompt"])
+
+    # 2. Missing header falls back cleanly to a candidate lens and keeps full text
+    msg2 = asyncio.run(session.execute_narration_turn(walk_config, 51.5142, -0.0885, None, geo))
+    assert msg2.lens is not None
+    assert msg2.lens.id in {"econ", "pol"}
+    assert msg2.text == "No header here, just narration."
+    assert fake_gemini.tts_calls[1] == "No header here, just narration."
+
+    # 3. Unknown lens ID still strips the header before TTS and falls back to a candidate
+    msg3 = asyncio.run(session.execute_narration_turn(walk_config, 51.5142, -0.0885, None, geo))
+    assert msg3.lens is not None
+    assert msg3.lens.id in {"econ", "pol"}
+    assert msg3.text == "Narration with unknown lens tag."
+    assert fake_gemini.tts_calls[2] == "Narration with unknown lens tag."
+
+
+def test_narration_turn_single_enabled_lens_uses_direct_prompt() -> None:
+    single_cfg = AppConfig(
+        lenses=[LensConfig(id="econ", name="Economics", enabled=True, prompt="Econ prompt")]
+    )
+    geo = make_geo()
+    fake_gemini = FakeGeminiClient(
+        [GeminiTextResult(text="Direct narration.", search_queries=[], sources=[])]
+    )
+    session = WalkSession("anon:test_single_lens", gemini=fake_gemini)
+
+    msg = asyncio.run(session.execute_narration_turn(single_cfg, 51.5142, -0.0885, None, geo))
+    assert msg.lens is not None
+    assert msg.lens.id == "econ"
+    assert msg.text == "Direct narration."
+    assert "Selected Lens (Economics):" in str(fake_gemini.text_calls[0]["prompt"])
+    assert "Candidate Lenses:" not in str(fake_gemini.text_calls[0]["prompt"])
 
 
 def test_failed_gemini_turn_leaves_session_state_untouched(walk_config: AppConfig) -> None:
