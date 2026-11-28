@@ -12,7 +12,7 @@ from hear.db import (
     ProfileAlreadyExistsError,
     ProfileNotFoundError,
 )
-from hear.models.config import AppConfig, GeminiConfig, LensConfig
+from hear.models.config import AppConfig, LensConfig
 from hear.models.events import EventLevel, EventSource
 from hear.models.gemini import GeminiTextResult, GroundingSource
 from hear.models.session import CurrentLocation
@@ -78,7 +78,6 @@ def test_profile_crud_clone_and_config_persistence(db_store: HearDB) -> None:
 
 def test_session_rehydration_owner_isolation_and_fts(db_store: HearDB) -> None:
     cfg = AppConfig(
-        gemini=GeminiConfig(tts_enabled=False),
         lenses=[LensConfig(id="econ", name="Economics", enabled=True, prompt="Econ lens")],
     )
     geo = make_geo()
@@ -183,7 +182,6 @@ def test_rehydration_clears_missing_audio_url_and_keeps_existing(
     (audio_dir / "present.wav").write_bytes(b"RIFF")
 
     cfg = AppConfig(
-        gemini=GeminiConfig(tts_enabled=True),
         lenses=[LensConfig(id="l1", name="L1", prompt="P1")],
     )
     geo = make_geo(short_label="Cornhill", full_address="Cornhill, London", neighborhood="City")
@@ -249,7 +247,6 @@ def test_last_audio_ended_at_persists_without_creating_row(db_store: HearDB) -> 
 
     # Updating an existing session persists last_audio_ended_at across reload
     cfg = AppConfig(
-        gemini=GeminiConfig(tts_enabled=True),
         lenses=[LensConfig(id="l1", name="L1", prompt="P1")],
     )
     geo = make_geo(short_label="Cornhill", full_address="Cornhill, London", neighborhood="City")

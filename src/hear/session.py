@@ -78,7 +78,6 @@ class TextAndTtsClient(Protocol):
         contents: list[GeminiContent],
         system_prompt: str,
         model: str,
-        temperature: float = 0.75,
         enable_google_search: bool = True,
         thinking_level: str | None = None,
     ) -> GeminiTextResult: ...
@@ -438,23 +437,19 @@ class WalkSession:
                 contents=trial_contents,
                 system_prompt=config.system_prompt,
                 model=gemini_cfg.model,
-                temperature=gemini_cfg.temperature,
                 enable_google_search=gemini_cfg.enable_google_search,
                 thinking_level=gemini_cfg.thinking_level,
             )
             llm_latency_ms = int((time.monotonic() - t_llm) * 1000)
 
-            audio_url: str | None = None
-            tts_latency_ms: int | None = None
-            if gemini_cfg.tts_enabled:
-                t_tts = time.monotonic()
-                audio_url = await self._gemini.generate_tts(
-                    text=llm_result.text,
-                    tts_model=gemini_cfg.tts_model,
-                    voice_name=gemini_cfg.tts_voice,
-                    style_prompt=gemini_cfg.tts_style_prompt,
-                )
-                tts_latency_ms = int((time.monotonic() - t_tts) * 1000)
+            t_tts = time.monotonic()
+            audio_url = await self._gemini.generate_tts(
+                text=llm_result.text,
+                tts_model=gemini_cfg.tts_model,
+                voice_name=gemini_cfg.tts_voice,
+                style_prompt=gemini_cfg.tts_style_prompt,
+            )
+            tts_latency_ms = int((time.monotonic() - t_tts) * 1000)
 
         now = time.time()
         model_turn = GeminiContent(role="model", parts=[GeminiPart(text=llm_result.text)])

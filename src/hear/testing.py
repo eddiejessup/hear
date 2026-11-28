@@ -27,14 +27,12 @@ class FakeGeminiClient:
         contents: list[GeminiContent],
         system_prompt: str,
         model: str,
-        temperature: float = 0.75,
         enable_google_search: bool = True,
         thinking_level: str | None = None,
     ) -> GeminiTextResult:
         self.text_calls.append(
             {
                 "model": model,
-                "temperature": temperature,
                 "enable_google_search": enable_google_search,
                 "thinking_level": thinking_level,
             }

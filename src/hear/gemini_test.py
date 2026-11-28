@@ -51,7 +51,7 @@ def test_empty_gemini_response_raises_502(tmp_path: Path) -> None:
             gemini.generate_text(
                 contents=[GeminiContent(role="user", parts=[GeminiPart(text="Hello")])],
                 system_prompt="System",
-                model="gemini-3.8-flash",
+                model="gemini-4-hydrogen",
             )
         )
     assert exc_info.value.status_code == 502
@@ -133,7 +133,7 @@ def test_tts_malformed_response_degrades_to_none(tmp_path: Path) -> None:
     assert asyncio.run(gemini.generate_tts("Hello")) is None
 
 
-def test_gemini_generate_text_payload_thinking_and_temperature(tmp_path: Path) -> None:
+def test_gemini_generate_text_payload_thinking(tmp_path: Path) -> None:
     ok_resp = httpx.Response(
         200,
         json={"candidates": [{"content": {"parts": [{"text": "Historical note."}]}}]},
@@ -147,28 +147,12 @@ def test_gemini_generate_text_payload_thinking_and_temperature(tmp_path: Path) -
             contents=[GeminiContent(role="user", parts=[GeminiPart(text="Hello")])],
             system_prompt="System",
             model="gemini-4-hydrogen",
-            temperature=0.75,
             thinking_level="medium",
         )
     )
     payload_g4 = mock_http.post.call_args.kwargs["json"]
     assert payload_g4["generationConfig"] == {"thinkingConfig": {"thinkingLevel": "medium"}}
     assert "temperature" not in payload_g4["generationConfig"]
-
-    asyncio.run(
-        gemini.generate_text(
-            contents=[GeminiContent(role="user", parts=[GeminiPart(text="Hello")])],
-            system_prompt="System",
-            model="gemini-3.8-flash",
-            temperature=0.75,
-            thinking_level="low",
-        )
-    )
-    payload_g38 = mock_http.post.call_args.kwargs["json"]
-    assert payload_g38["generationConfig"] == {
-        "temperature": 0.75,
-        "thinkingConfig": {"thinkingLevel": "low"},
-    }
 
 
 def test_gemini_usage_metadata_parsed_and_logged_on_completion_events(
@@ -256,7 +240,6 @@ def test_gemini_usage_metadata_parsed_and_logged_on_completion_events(
         gemini=GeminiConfig(
             model="gemini-4-hydrogen",
             thinking_level="medium",
-            tts_enabled=False,
         ),
         lenses=[LensConfig(id="econ", name="Econ", enabled=True, prompt="Econ")],
     )
@@ -315,7 +298,7 @@ def test_event_logger_contextvar_correlation_and_malformed_text_json(
                 gemini.generate_text(
                     contents=[GeminiContent(role="user", parts=[GeminiPart(text="Hi")])],
                     system_prompt="System",
-                    model="gemini-3.8-flash",
+                    model="gemini-4-hydrogen",
                 )
             )
         assert exc_info.value.status_code == 502

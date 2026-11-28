@@ -259,15 +259,11 @@ class GeminiClient:
         contents: list[GeminiContent],
         system_prompt: str,
         model: str,
-        temperature: float = 0.75,
         enable_google_search: bool = True,
         thinking_level: str | None = None,
     ) -> GeminiTextResult:
         """Call Gemini generateContent REST API with multi-turn contents and Google Search."""
         generation_config: dict[str, Any] = {}
-        # Gemini 4 deprecates custom sampling parameters (temperature is ignored server-side).
-        if not model.startswith("gemini-4"):
-            generation_config["temperature"] = temperature
         if thinking_level:
             generation_config["thinkingConfig"] = {"thinkingLevel": thinking_level}
 

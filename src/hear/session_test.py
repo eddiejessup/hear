@@ -53,7 +53,7 @@ def test_sample_lens_without_replacement_and_reset(walk_config: AppConfig) -> No
 
 
 def test_failed_gemini_turn_does_not_mutate_used_lens_ids(walk_config: AppConfig) -> None:
-    cfg = walk_config.model_copy(update={"gemini": GeminiConfig(tts_enabled=False)})
+    cfg = walk_config
     geo = make_geo()
     fake_gemini = FakeGeminiClient(
         [
@@ -296,7 +296,6 @@ def test_walk_session_forwards_thinking_level() -> None:
         gemini=GeminiConfig(
             model="gemini-4-hydrogen",
             thinking_level="high",
-            tts_enabled=False,
         )
     )
     asyncio.run(sess.run_gemini_turn(cfg, "Tell me about this street."))

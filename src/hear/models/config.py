@@ -17,9 +17,7 @@ class ConfigModel(HearModel):
 class GeminiConfig(ConfigModel):
     model: str = Field(default="gemini-4-hydrogen", pattern=_MODEL_ID_PATTERN)
     thinking_level: ThinkingLevel | None = Field(default="medium")
-    temperature: float = Field(default=0.75, ge=0.0, le=2.0)
     enable_google_search: bool = True
-    tts_enabled: bool = True
     tts_model: str = Field(default="gemini-3.8-flash-tts", pattern=_MODEL_ID_PATTERN)
     tts_voice: str = Field(default="Charon", min_length=1, max_length=64)
     tts_style_prompt: str = Field(default="", max_length=1000)

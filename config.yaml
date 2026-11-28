@@ -1,9 +1,7 @@
 gemini:
   model: gemini-4-hydrogen
   thinking_level: medium
-  temperature: 0.75
   enable_google_search: true
-  tts_enabled: true
   tts_model: gemini-3.8-flash-tts
   tts_voice: Charon
   tts_style_prompt: sharp, dryly engaging historian and essayist, calm and measured outdoor walking podcast

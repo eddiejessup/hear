@@ -198,7 +198,6 @@ export function createDrawersController({
     );
     document.getElementById("cfgThinkingLevel").value = g.thinking_level || "";
     setSelectValuePreservingCustom(document.getElementById("cfgVoice"), g.tts_voice, "Charon");
-    document.getElementById("cfgTtsEnabled").value = String(g.tts_enabled ?? true);
     document.getElementById("cfgTtsStyle").value = g.tts_style_prompt || "";
     document.getElementById("cfgMinDist").value = t.min_distance_meters ?? 120;
     document.getElementById("cfgMinCooldown").value = t.min_cooldown_seconds ?? 90;
@@ -418,7 +417,6 @@ export function createDrawersController({
     updated.gemini.thinking_level = document.getElementById("cfgThinkingLevel").value || null;
     updated.gemini.tts_voice =
       document.getElementById("cfgVoice").value || updated.gemini.tts_voice || "Charon";
-    updated.gemini.tts_enabled = document.getElementById("cfgTtsEnabled").value === "true";
     updated.gemini.tts_style_prompt = document.getElementById("cfgTtsStyle").value;
 
     updated.triggers = updated.triggers || {};
