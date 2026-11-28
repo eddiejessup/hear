@@ -7,6 +7,12 @@ import {
   updateProfileBadge,
 } from "./drawers.js";
 import {
+  bootstrapNativePrefs,
+  installNativeEventHandler,
+  isNativeWalkActive,
+  syncNativeSession,
+} from "./native.js";
+import {
   approxDistanceMeters,
   appState,
   computeTriggerGate,
@@ -369,18 +375,45 @@ function bindDomEvents() {
 }
 
 async function init() {
+  bootstrapNativePrefs({ state: appState, speedBtn });
   const initialAuto = getAutoTriggerEnabled();
   patchSection("device", { autoTriggerEnabled: initialAuto }, "init_device_prefs");
   updateAutoTriggerButton(initialAuto);
   updateProfileBadge(getActiveProfile() || null);
 
-  subscribeState(() => renderStateUI());
+  subscribeState(() => {
+    renderStateUI();
+    syncNativeSession(appState);
+  });
+  installNativeEventHandler({
+    state: appState,
+    onWalkStateChange: (walking) => {
+      if (walking && appState.gps.watchId !== null && navigator.geolocation) {
+        navigator.geolocation.clearWatch(appState.gps.watchId);
+        patchSection("gps", { watchId: null }, "native_walk_started");
+      } else if (!walking && !appState.gps.simulated) {
+        startGpsWatch();
+      }
+    },
+    onResume: () => {
+      if (!isGenerating()) {
+        syncStateFromServer();
+      }
+    },
+    onNewNarration: () => {
+      if (!isGenerating()) {
+        syncStateFromServer();
+      }
+    },
+    onAudioEnded: () => sendPing(true),
+  });
   bindDomEvents();
   audio.setupAudioEvents();
   audio.setupMediaSession();
   telemetry.start();
   renderStateUI();
   await syncStateFromServer({ forceFeedRender: true });
+  syncNativeSession(appState);
   telemetry.flush();
   startGpsWatch();
   setInterval(periodicPing, 6000);
@@ -534,6 +567,7 @@ function normalizeHeading(val) {
 }
 
 function startGpsWatch() {
+  if (isNativeWalkActive()) return;
   if (!navigator.geolocation) {
     patchSection(
       "gps",
@@ -582,6 +616,7 @@ function startGpsWatch() {
 }
 
 async function periodicPing() {
+  if (isNativeWalkActive() && !appState.gps.simulated) return;
   const coords = appState.gps.coords;
   if (!coords || isGenerating()) return;
   const gpsStatus = getEffectiveGpsStatus(appState);

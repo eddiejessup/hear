@@ -1,3 +1,4 @@
+import { isNativeAndroid } from "./native.js";
 import { PlaybackState, patchSection } from "./state.js";
 
 export function createAudioController({
@@ -54,10 +55,42 @@ export function createAudioController({
     });
   }
 
+  let nativePlayPauseWired = false;
+
+  function ensureNativePlayerControls(title) {
+    mainAudio.style.display = "none";
+    const btn = document.getElementById("nativePlayPauseBtn");
+    if (!btn) return;
+    btn.style.display = "block";
+    if (!nativePlayPauseWired) {
+      nativePlayPauseWired = true;
+      btn.addEventListener("click", () => {
+        window.HearNative.togglePlayPause?.();
+      });
+    }
+    btn.textContent = `⏸ ${title || "Historical Narration"}`;
+  }
+
   function playAudioUrl(url, title, subtitle) {
     const reqId = ++playRequestId;
     cancelBrowserTts();
     const rate = state.playback.speeds[state.playback.speedIdx];
+    if (isNativeAndroid()) {
+      ensureNativePlayerControls(title);
+      audioBar.classList.add("visible");
+      window.HearNative.setPlaybackSpeed?.(rate);
+      window.HearNative.playAudio?.(
+        url,
+        title || "Historical Narration",
+        subtitle || "Hear Walking Companion"
+      );
+      patchSection(
+        "playback",
+        { currentTitle: title || "Historical Narration", lastError: null },
+        "audio_load"
+      );
+      return;
+    }
     audioBar.classList.add("visible");
     mainAudio.defaultPlaybackRate = rate;
     mainAudio.src = url;
@@ -126,6 +159,9 @@ export function createAudioController({
     const rate = state.playback.speeds[nextIdx];
     mainAudio.defaultPlaybackRate = rate;
     mainAudio.playbackRate = rate;
+    if (isNativeAndroid()) {
+      window.HearNative.setPlaybackSpeed?.(rate);
+    }
     speedBtn.textContent = `${rate}x`;
     patchSection("playback", { speedIdx: nextIdx }, "audio_speed");
   }
@@ -164,6 +200,7 @@ export function createAudioController({
   // Plays an ultra-quiet generated WAV loop so Android Chrome keeps the MediaSession
   // and background tab alive even during silent walking intervals between narrations.
   function ensureSilentKeepAlive() {
+    if (isNativeAndroid()) return;
     if (state.playback.keepAliveActive || keepAliveStarting) return;
     try {
       if (!keepAliveAudio) {
@@ -214,6 +251,9 @@ export function createAudioController({
 
   function stopAndReset() {
     playRequestId += 1;
+    if (isNativeAndroid()) {
+      window.HearNative.stopAudio?.();
+    }
     mainAudio.pause();
     mainAudio.removeAttribute("src");
     mainAudio.load();
