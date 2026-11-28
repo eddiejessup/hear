@@ -20,12 +20,6 @@ export const GenerationState = Object.freeze({
   CHATTING: "chatting",
 });
 
-export const WakeLockState = Object.freeze({
-  OFF: "off",
-  ACTIVE: "active",
-  ERROR: "error",
-});
-
 export const NetworkState = Object.freeze({
   IDLE: "idle",
   OK: "ok",
@@ -56,7 +50,6 @@ export const appState = {
     status: PlaybackState.IDLE,
     speedIdx: 0,
     speeds: [1.0, 1.15, 1.25, 1.4],
-    keepAliveActive: false,
     currentTitle: null,
     lastError: null,
   },
@@ -82,10 +75,6 @@ export const appState = {
   device: {
     autoTriggerEnabled: false,
     visibility: typeof document !== "undefined" ? document.visibilityState : "visible",
-    pocketMode: false,
-    wakeLock: WakeLockState.OFF,
-    wakeLockSentinel: null,
-    wakeLockError: null,
   },
 };
 

@@ -12,11 +12,6 @@ export const FrontendEventType = Object.freeze({
   APP_INIT: "app_init",
   VISIBILITY_CHANGE: "visibility_change",
   PAGE_HIDE: "page_hide",
-  POCKET_ENTER: "pocket_enter",
-  POCKET_EXIT: "pocket_exit",
-  WAKELOCK_ACQUIRED: "wakelock_acquired",
-  WAKELOCK_RELEASED: "wakelock_released",
-  WAKELOCK_ERROR: "wakelock_error",
   NETWORK_ONLINE: "network_online",
   NETWORK_OFFLINE: "network_offline",
   GPS_UNSUPPORTED: "gps_unsupported",
@@ -29,11 +24,6 @@ export const FrontendEventType = Object.freeze({
   AUDIO_ENDED: "audio_ended",
   AUDIO_ERROR: "audio_error",
   AUDIO_AUTOPLAY_BLOCKED: "audio_autoplay_blocked",
-  TTS_PLAY: "tts_play",
-  TTS_ENDED: "tts_ended",
-  TTS_ERROR: "tts_error",
-  KEEPALIVE_STARTED: "keepalive_started",
-  KEEPALIVE_FAILED: "keepalive_failed",
   MEDIASESSION_ACTION: "mediasession_action",
   NARRATION_TRIGGERED: "narration_triggered",
   API_ERROR: "api_error",
@@ -206,7 +196,6 @@ export function createTelemetryClient({
             ? Math.round((nowMs - state.gps.lastFixAt) / 1000)
             : null,
           visibility: state.device.visibility,
-          pocket_mode: state.device.pocketMode,
         },
         TelemetryLevel.WARN
       );
@@ -231,34 +220,11 @@ export function createTelemetryClient({
         case "visibility_change":
           track(FrontendEventType.VISIBILITY_CHANGE, {
             state: cur.device.visibility,
-            pocket_mode: cur.device.pocketMode,
             playback: cur.playback.status,
           });
           if (cur.device.visibility === "hidden") {
             flush({ useBeacon: true });
           }
-          break;
-        case "pocket_enter":
-          track(FrontendEventType.POCKET_ENTER);
-          break;
-        case "pocket_exit":
-          track(FrontendEventType.POCKET_EXIT);
-          break;
-        case "wakelock_acquired":
-          track(FrontendEventType.WAKELOCK_ACQUIRED);
-          break;
-        case "wakelock_released":
-          track(FrontendEventType.WAKELOCK_RELEASED, {
-            visibility: cur.device.visibility,
-            pocket_mode: cur.device.pocketMode,
-          });
-          break;
-        case "wakelock_error":
-          track(
-            FrontendEventType.WAKELOCK_ERROR,
-            { error: cur.device.wakeLockError },
-            TelemetryLevel.WARN
-          );
           break;
         case "network_online":
           track(FrontendEventType.NETWORK_ONLINE);
@@ -313,22 +279,6 @@ export function createTelemetryClient({
             TelemetryLevel.WARN
           );
           break;
-        case "tts_play":
-          track(FrontendEventType.TTS_PLAY);
-          break;
-        case "tts_ended":
-          track(FrontendEventType.TTS_ENDED);
-          break;
-        case "tts_error":
-          track(
-            FrontendEventType.TTS_ERROR,
-            { error: cur.playback.lastError },
-            TelemetryLevel.WARN
-          );
-          break;
-        case "keepalive_started":
-          track(FrontendEventType.KEEPALIVE_STARTED);
-          break;
         default:
           break;
       }
@@ -364,7 +314,6 @@ export function createTelemetryClient({
     window.addEventListener("pagehide", () => {
       track(FrontendEventType.PAGE_HIDE, {
         visibility: state?.device?.visibility || null,
-        pocket_mode: state?.device?.pocketMode || false,
       });
       flush({ useBeacon: true });
     });
@@ -379,7 +328,6 @@ export function createTelemetryClient({
         (window.matchMedia?.("(display-mode: standalone)")?.matches ||
           window.navigator?.standalone === true),
       has_geolocation: typeof navigator !== "undefined" && "geolocation" in navigator,
-      has_wakelock: typeof navigator !== "undefined" && "wakeLock" in navigator,
       has_mediasession: typeof navigator !== "undefined" && "mediaSession" in navigator,
       user_agent: typeof navigator !== "undefined" ? navigator.userAgent.slice(0, 160) : "",
     });

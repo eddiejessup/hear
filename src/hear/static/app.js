@@ -29,7 +29,6 @@ import {
   patchSection,
   setTopLevelState,
   subscribeState,
-  WakeLockState,
 } from "./state.js";
 import { createTelemetryClient, FrontendEventType, TelemetryLevel } from "./telemetry.js";
 
@@ -77,8 +76,6 @@ const audio = createAudioController({
   onNextTrack: (reason) => triggerNarration(reason),
   onMediaSessionAction: (action) =>
     telemetry.track(FrontendEventType.MEDIASESSION_ACTION, { action }),
-  onKeepAliveError: (error) =>
-    telemetry.track(FrontendEventType.KEEPALIVE_FAILED, { error }, TelemetryLevel.WARN),
 });
 
 const drawers = createDrawersController({
@@ -167,26 +164,18 @@ function renderStateUI() {
 
   // 5. Sync / device health badge
   const syncBadge = document.getElementById("syncBadge");
-  const wlSuffix = appState.device.wakeLock === WakeLockState.ACTIVE ? " • WL" : "";
   if (appState.network.status === NetworkState.OFFLINE) {
-    setBadge(syncBadge, `Offline${wlSuffix}`, "error");
+    setBadge(syncBadge, "Offline", "error");
   } else if (appState.network.status === NetworkState.ERROR) {
-    setBadge(syncBadge, `Sync err${wlSuffix}`, "error");
+    setBadge(syncBadge, "Sync err", "error");
   } else if (appState.network.lastPingAt) {
     const pingAge = formatAgeShort(appState.network.lastPingAt, nowMs);
-    setBadge(syncBadge, `Sync: ${pingAge}${wlSuffix}`, "muted");
+    setBadge(syncBadge, `Sync: ${pingAge}`, "muted");
   } else {
-    setBadge(syncBadge, `Sync: --${wlSuffix}`, "muted");
+    setBadge(syncBadge, "Sync: --", "muted");
   }
 
-  // 6. Pocket Mode status line
-  const pocketStatus = document.getElementById("pocketStatus");
-  if (pocketStatus) {
-    const place = coords?.short_label || "No GPS";
-    pocketStatus.textContent = `${place} • Moved ${distVal} • ${gate.label}`;
-  }
-
-  // 7. Collapsible State Inspector panel (only render DOM when expanded)
+  // 6. Collapsible State Inspector panel (only render DOM when expanded)
   const panel = document.getElementById("stateInspectorPanel");
   if (panel?.classList.contains("open")) {
     const coordStr = coords
@@ -205,10 +194,7 @@ function renderStateUI() {
       ["Coords", coordStr],
       ["Gate", `${gate.code} (${gate.label})`],
       ["Cooldown / Silence", `${Math.ceil(cooldownS)}s • ${silenceStr}`],
-      [
-        "Playback",
-        `${appState.playback.status} • ${speedRate}x • KA:${appState.playback.keepAliveActive ? "on" : "off"}`,
-      ],
+      ["Playback", `${appState.playback.status} • ${speedRate}x`],
       [
         "Generation",
         appState.generation.status === GenerationState.IDLE
@@ -217,7 +203,7 @@ function renderStateUI() {
       ],
       [
         "Device State",
-        `auto:${appState.device.autoTriggerEnabled ? "on" : "off"} • vis:${appState.device.visibility} • wl:${appState.device.wakeLock} • pocket:${appState.device.pocketMode ? "on" : "off"}`,
+        `auto:${appState.device.autoTriggerEnabled ? "on" : "off"} • vis:${appState.device.visibility}`,
       ],
       [
         "Network",
@@ -271,7 +257,6 @@ function bindDomEvents() {
   document.getElementById("versionBadge").addEventListener("click", drawers.openSimDrawer);
   document.getElementById("autoToggleBtn").addEventListener("click", drawers.toggleAutoTrigger);
   document.getElementById("newWalkBtn").addEventListener("click", drawers.startNewWalk);
-  document.getElementById("pocketBtn").addEventListener("click", enterPocketMode);
   document.getElementById("openSimBtn").addEventListener("click", drawers.openSimDrawer);
   document.getElementById("openConfigBtn").addEventListener("click", drawers.openConfigDrawer);
 
@@ -285,23 +270,12 @@ function bindDomEvents() {
   speedBtn.addEventListener("click", audio.cycleSpeed);
 
   document.getElementById("chatForm").addEventListener("submit", sendChat);
-  document.getElementById("micBtn").addEventListener("click", toggleDictation);
-
-  document.getElementById("pocketOverlay").addEventListener("dblclick", exitPocketMode);
-  document.getElementById("pocketNarrateBtn").addEventListener("click", (event) => {
-    event.stopPropagation();
-    triggerNarration("pocket_button");
-  });
 
   // Delegated click handler for play buttons inside the message feed
   document.getElementById("feed").addEventListener("click", (event) => {
     const btn = event.target.closest(".play-clip-btn");
-    if (!btn) return;
-    if (btn.dataset.audioUrl) {
-      audio.playAudioUrl(btn.dataset.audioUrl, btn.dataset.title, btn.dataset.subtitle);
-    } else if (btn.dataset.text) {
-      audio.speakBrowserTts(btn.dataset.text);
-    }
+    if (!btn?.dataset.audioUrl) return;
+    audio.playAudioUrl(btn.dataset.audioUrl, btn.dataset.title, btn.dataset.subtitle);
   });
 
   // Simulator drawer events
@@ -356,13 +330,12 @@ function bindDomEvents() {
   document.addEventListener("visibilitychange", () => {
     const visibility = document.visibilityState;
     patchSection("device", { visibility }, "visibility_change");
-    if (visibility === "visible") {
-      if (appState.device.pocketMode) {
-        requestScreenWakeLock();
-      }
-      if (!isGenerating() && Date.now() - lastStateSyncAt > VISIBILITY_SYNC_MIN_INTERVAL_MS) {
-        syncStateFromServer();
-      }
+    if (
+      visibility === "visible" &&
+      !isGenerating() &&
+      Date.now() - lastStateSyncAt > VISIBILITY_SYNC_MIN_INTERVAL_MS
+    ) {
+      syncStateFromServer();
     }
   });
   window.addEventListener("online", () => {
@@ -749,7 +722,6 @@ async function triggerNarration(reason = "manual") {
     return;
   }
 
-  audio.ensureSilentKeepAlive();
   telemetry.track(FrontendEventType.NARRATION_TRIGGERED, {
     reason,
     lens_id: appState.selectedLensId || null,
@@ -843,7 +815,6 @@ async function sendChat(event) {
   const text = input.value.trim();
   if (!text || isGenerating()) return;
 
-  audio.ensureSilentKeepAlive();
   input.value = "";
   patchSection(
     "generation",
@@ -998,7 +969,7 @@ function appendMessageCard(msg, autoPlay) {
 
     const playBtnHtml = msg.audio_url
       ? `<button class="play-clip-btn" data-audio-url="${escapeHtml(msg.audio_url)}" data-title="${escapeHtml(locTitle)}" data-subtitle="${escapeHtml(msg.lens?.name || "Hear")}">▶ Play Audio</button>`
-      : `<button class="play-clip-btn" data-text="${escapeHtml(msg.text)}">🔊 Speak (Browser)</button>`;
+      : "";
 
     card.innerHTML = `
       <div class="msg-header">
@@ -1016,19 +987,12 @@ function appendMessageCard(msg, autoPlay) {
   feed.appendChild(card);
   feed.scrollTop = feed.scrollHeight;
 
-  if (autoPlay && msg.role === "assistant") {
-    if (msg.audio_url) {
-      audio.playAudioUrl(
-        msg.audio_url,
-        msg.location?.short_label || "Hear",
-        msg.lens?.name || "Historical Narration"
-      );
-    } else if (
-      appState.currentConfig?.gemini?.tts_enabled === false &&
-      "speechSynthesis" in window
-    ) {
-      audio.speakBrowserTts(msg.text);
-    }
+  if (autoPlay && msg.role === "assistant" && msg.audio_url) {
+    audio.playAudioUrl(
+      msg.audio_url,
+      msg.location?.short_label || "Hear",
+      msg.lens?.name || "Historical Narration"
+    );
   }
   return card;
 }
@@ -1041,102 +1005,6 @@ function addSystemBanner(text) {
   div.innerHTML = `<div class="msg-body" style="color: #fcd34d;">${escapeHtml(text)}</div>`;
   feed.appendChild(div);
   feed.scrollTop = feed.scrollHeight;
-}
-
-// ---------------------------------------------------------------------------
-// Pocket Mode (WakeLock + Pure-Black OLED Overlay)
-// ---------------------------------------------------------------------------
-let wakeLockRequestInFlight = false;
-
-async function requestScreenWakeLock() {
-  if (!("wakeLock" in navigator)) return;
-  if (appState.device.wakeLockSentinel || wakeLockRequestInFlight) return;
-  wakeLockRequestInFlight = true;
-  try {
-    const sentinel = await navigator.wakeLock.request("screen");
-    if (!appState.device.pocketMode) {
-      try {
-        await sentinel.release();
-      } catch (_e) {
-        // Ignore already-released WakeLock errors
-      }
-      return;
-    }
-    sentinel.addEventListener("release", () => {
-      if (appState.device.wakeLockSentinel === sentinel) {
-        patchSection(
-          "device",
-          { wakeLock: WakeLockState.OFF, wakeLockSentinel: null },
-          "wakelock_released"
-        );
-      }
-    });
-    patchSection(
-      "device",
-      { wakeLock: WakeLockState.ACTIVE, wakeLockSentinel: sentinel, wakeLockError: null },
-      "wakelock_acquired"
-    );
-  } catch (e) {
-    console.warn("WakeLock request failed:", e);
-    patchSection(
-      "device",
-      { wakeLock: WakeLockState.ERROR, wakeLockError: e?.message || "wakelock_failed" },
-      "wakelock_error"
-    );
-  } finally {
-    wakeLockRequestInFlight = false;
-  }
-}
-
-async function enterPocketMode() {
-  audio.ensureSilentKeepAlive();
-  document.getElementById("pocketOverlay").classList.add("active");
-  patchSection("device", { pocketMode: true }, "pocket_enter");
-  await requestScreenWakeLock();
-}
-
-async function exitPocketMode() {
-  document.getElementById("pocketOverlay").classList.remove("active");
-  patchSection("device", { pocketMode: false }, "pocket_exit");
-  const sentinel = appState.device.wakeLockSentinel;
-  if (sentinel) {
-    try {
-      await sentinel.release();
-    } catch (_e) {
-      // Ignore already-released WakeLock errors
-    }
-    if (appState.device.wakeLockSentinel === sentinel) {
-      patchSection(
-        "device",
-        { wakeLock: WakeLockState.OFF, wakeLockSentinel: null },
-        "wakelock_released"
-      );
-    }
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Voice Dictation (Web Speech API)
-// ---------------------------------------------------------------------------
-function toggleDictation() {
-  const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
-  if (!SpeechRec) {
-    alert("Use the microphone icon on your Pixel keyboard to dictate.");
-    document.getElementById("chatInput").focus();
-    return;
-  }
-  const rec = new SpeechRec();
-  rec.lang = "en-US";
-  rec.interimResults = false;
-  const micBtn = document.getElementById("micBtn");
-  micBtn.classList.add("active");
-  rec.onresult = (e) => {
-    const transcript = e.results[0][0].transcript;
-    document.getElementById("chatInput").value = transcript;
-  };
-  rec.onend = () => micBtn.classList.remove("active");
-  rec.onerror = () => micBtn.classList.remove("active");
-  rec.start();
 }
 
 init();

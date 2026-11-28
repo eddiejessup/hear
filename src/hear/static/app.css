@@ -587,22 +587,3 @@ footer {
 #resetConfigBtn.hidden {
   display: none;
 }
-
-/* Pocket Dim Screen Overlay (OLED Black) */
-#pocketOverlay {
-  position: fixed;
-  inset: 0;
-  background: #000000;
-  color: #444;
-  z-index: 100;
-  display: none;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  text-align: center;
-  user-select: none;
-  padding: 24px;
-}
-#pocketOverlay.active {
-  display: flex;
-}

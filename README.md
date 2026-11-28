@@ -42,10 +42,10 @@ hear/
         │   └── session.py   # Walk session, messages, trigger status & DebugInfo models
         └── static/
             ├── index.html   # Mobile web UI shell
-            ├── app.css      # Dark-mode & OLED pocket overlay styles
-            ├── app.js       # Main UI controller, GPS/ping loop & Pocket Mode
+            ├── app.css      # Dark-mode mobile styles
+            ├── app.js       # Main UI controller & GPS/ping loop
             ├── api.js       # Authenticated fetch wrapper & client/token cookie sync
-            ├── audio.js     # Audio playback, MediaSession & silent keep-alive controller
+            ├── audio.js     # Audio playback & MediaSession controller
             ├── drawers.js   # Simulator & config drawer controllers
             ├── state.js     # Reactive client state store & trigger-gate computation
             └── telemetry.js # Frontend event buffering, beacon flush & GPS staleness tracking
