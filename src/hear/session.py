@@ -478,9 +478,7 @@ class WalkSession:
             tts_latency_ms=tts_latency_ms,
         )
 
-    def _select_lens(
-        self, config: AppConfig, requested_lens_id: str | None = None
-    ) -> tuple[LensConfig, bool]:
+    def _select_lens(self, config: AppConfig) -> tuple[LensConfig, bool]:
         all_lenses = config.lenses
         enabled_lenses = [lens for lens in all_lenses if lens.enabled]
         if not enabled_lenses:
@@ -495,11 +493,6 @@ class WalkSession:
                 )
             ]
 
-        if requested_lens_id:
-            for lens in enabled_lenses:
-                if lens.id == requested_lens_id:
-                    return lens, False
-
         available = [lens for lens in enabled_lenses if lens.id not in self.used_lens_ids]
         reset_pool = not available
         if reset_pool:
@@ -513,8 +506,8 @@ class WalkSession:
         if lens.id and lens.id not in self.used_lens_ids:
             self.used_lens_ids.append(lens.id)
 
-    def sample_lens(self, config: AppConfig, requested_lens_id: str | None = None) -> LensConfig:
-        chosen, reset_pool = self._select_lens(config, requested_lens_id=requested_lens_id)
+    def sample_lens(self, config: AppConfig) -> LensConfig:
+        chosen, reset_pool = self._select_lens(config)
         self._record_lens_used(chosen, reset_pool=reset_pool)
         return chosen
 
@@ -615,19 +608,14 @@ class WalkSession:
         heading: float | None,
         geo: GeoContext,
         lens: LensConfig,
-        custom_focus: str | None = None,
     ) -> str:
         compass = compass_bearing_label(heading)
         heading_str = f" | Heading: {compass}" if compass else ""
-        focus_str = (
-            f"\nAdditional user request for this stop: {custom_focus}" if custom_focus else ""
-        )
         return (
             f"{format_location_trigger_header(geo.short_label)}\n"
             f"Coordinates: {lat:.5f}, {lon:.5f}{heading_str}\n"
             f"Full address context: {geo.full_address}\n\n"
-            f"Selected Lens ({lens.name}): {lens.prompt}"
-            f"{focus_str}\n\n"
+            f"Selected Lens ({lens.name}): {lens.prompt}\n\n"
             "Narrate an insightful historical segment about this location "
             "through the selected lens."
         )
@@ -695,19 +683,16 @@ class WalkSession:
         lon: float,
         heading: float | None,
         geo: GeoContext,
-        requested_lens_id: str | None = None,
-        custom_focus: str | None = None,
         reason: str | None = "manual",
         device_id: str | None = None,
     ) -> AssistantMessage:
-        lens, reset_pool = self._select_lens(config, requested_lens_id=requested_lens_id)
+        lens, reset_pool = self._select_lens(config)
         location_prompt = self.build_narration_prompt(
             lat=lat,
             lon=lon,
             heading=heading,
             geo=geo,
             lens=lens,
-            custom_focus=custom_focus,
         )
         turn = await self.run_gemini_turn(config, location_prompt, device_id=device_id)
         self._record_lens_used(lens, reset_pool=reset_pool)

@@ -222,7 +222,6 @@ class MainActivity : ComponentActivity() {
       WebBridge(
         context = this,
         prefs = prefs,
-        onRequestStartWalk = { runOnUiThread { requestPermissionsAndStartWalk() } },
       ),
       "HearNative",
     )

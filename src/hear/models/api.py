@@ -63,8 +63,6 @@ class NarrateRequest(HearModel):
     lat: float | None = Field(default=None, ge=-90.0, le=90.0)
     lon: float | None = Field(default=None, ge=-180.0, le=180.0)
     heading: float | None = Field(default=None, ge=0.0, le=360.0)
-    lens_id: str | None = Field(default=None, max_length=128)
-    custom_focus: str | None = Field(default=None, max_length=1000)
     reason: str | None = Field(default="manual", max_length=128)
 
     @field_validator("heading", mode="before")
@@ -111,7 +109,6 @@ class StateResponse(HearModel):
     current_location: CurrentLocation | None
     last_trigger_location: TriggerLocation | None
     messages: list[UIMessage]
-    used_lens_ids: list[str]
     trigger_status: TriggerStatus
     config: AppConfig
     config_editable: bool

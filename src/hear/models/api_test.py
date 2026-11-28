@@ -44,4 +44,7 @@ def test_ping_and_narrate_normalize_negative_and_non_finite_gps_sentinels() -> N
     assert narrate.heading is None
 
     with pytest.raises(ValidationError):
+        NarrateRequest.model_validate({"lat": 51.5, "lon": -0.1, "lens_id": "econ"})
+
+    with pytest.raises(ValidationError):
         PingRequest.model_validate({"lat": 51.5, "lon": -0.1, "heading": "invalid"})

@@ -24,7 +24,7 @@ export function syncClientIdCookie(clientId) {
   document.cookie = `hear_client_id=${encodeURIComponent(clientId)}; max-age=31536000; ${cookieSecurityAttrs()}`;
 }
 
-export function syncProfileCookie(profileId) {
+function syncProfileCookie(profileId) {
   const clean = sanitizeProfileId(profileId);
   if (clean) {
     document.cookie = `hear_profile=${encodeURIComponent(clean)}; max-age=31536000; ${cookieSecurityAttrs()}`;

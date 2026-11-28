@@ -65,7 +65,6 @@ export function createDrawersController({
   state,
   audio,
   telemetry,
-  renderLensesStrip,
   sendPing,
   startGpsWatch,
   syncStateFromServer,
@@ -350,7 +349,6 @@ export function createDrawersController({
       }
 
       audio.stopAndReset();
-      setTopLevelState({ selectedLensId: "" }, "profile_switched");
       patchSection("network", { lastPingSnapshot: null }, "profile_switched");
       if (document.getElementById("configBackdrop").classList.contains("open")) {
         populateConfigDrawerUI();
@@ -485,7 +483,6 @@ export function createDrawersController({
         { status: data.trigger_status, updatedAt: Date.now() },
         "config_saved"
       );
-      renderLensesStrip(state.currentConfig.lenses || []);
       closeConfigDrawer();
       sendPing(false);
     } catch (err) {
@@ -535,7 +532,6 @@ export function createDrawersController({
         { status: data.trigger_status, updatedAt: Date.now() },
         "config_reset"
       );
-      renderLensesStrip(state.currentConfig.lenses || []);
       populateConfigDrawerUI();
       sendPing(false);
     } catch (err) {

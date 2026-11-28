@@ -447,19 +447,6 @@ class HearDB:
             ).fetchall()
             return [_row_to_profile(r) for r in rows]
 
-    def get_profile(self, profile_id: str) -> ProfileRecord | None:
-        with self._lock:
-            conn = self._connect()
-            row = conn.execute(
-                """
-                SELECT profile_id, config_json, created_at, updated_at
-                FROM profiles
-                WHERE profile_id = ?
-                """,
-                (profile_id,),
-            ).fetchone()
-            return _row_to_profile(row) if row is not None else None
-
     def profile_exists(self, profile_id: str) -> bool:
         cached = self._profile_ids_cache
         if cached is not None:

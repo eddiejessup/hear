@@ -82,7 +82,6 @@ const drawers = createDrawersController({
   state: appState,
   audio,
   telemetry,
-  renderLensesStrip,
   sendPing,
   startGpsWatch,
   syncStateFromServer,
@@ -475,7 +474,6 @@ async function syncStateFromServer({ forceFeedRender = false } = {}) {
     patchSection("trigger", { status: data.trigger_status, updatedAt: Date.now() }, "state_synced");
 
     updateProfileBadge(data.active_profile);
-    renderLensesStrip(appState.currentConfig?.lenses || []);
     renderDebugInfo(data.debug_info, {
       sessionId: data.session_id,
       activeProfile: data.active_profile,
@@ -722,7 +720,6 @@ async function triggerNarration(reason = "manual") {
 
   telemetry.track(FrontendEventType.NARRATION_TRIGGERED, {
     reason,
-    lens_id: appState.selectedLensId || null,
     gps_status: getEffectiveGpsStatus(appState),
     visibility: appState.device.visibility,
   });
@@ -744,7 +741,6 @@ async function triggerNarration(reason = "manual") {
         lat: coords.lat,
         lon: coords.lon,
         heading: normalizeHeading(coords.heading),
-        lens_id: appState.selectedLensId || null,
         reason,
       }),
     });
@@ -907,39 +903,6 @@ async function sendChat(event) {
 // ---------------------------------------------------------------------------
 // UI Rendering
 // ---------------------------------------------------------------------------
-function renderLensesStrip(lenses) {
-  const enabledLenses = (lenses || []).filter((lens) => lens.enabled !== false);
-  if (
-    appState.selectedLensId &&
-    !enabledLenses.some((lens) => lens.id === appState.selectedLensId)
-  ) {
-    setTopLevelState({ selectedLensId: "" }, "lens_reset");
-  }
-
-  const strip = document.getElementById("lensStrip");
-  strip.innerHTML = "";
-
-  const randomChip = document.createElement("button");
-  randomChip.className = `lens-chip ${appState.selectedLensId === "" ? "selected" : ""}`;
-  randomChip.textContent = "🎲 Random Pool";
-  randomChip.addEventListener("click", () => {
-    setTopLevelState({ selectedLensId: "" }, "lens_selected");
-    renderLensesStrip(lenses);
-  });
-  strip.appendChild(randomChip);
-
-  for (const lens of enabledLenses) {
-    const chip = document.createElement("button");
-    chip.className = `lens-chip ${appState.selectedLensId === lens.id ? "selected" : ""}`;
-    chip.textContent = lens.name;
-    chip.addEventListener("click", () => {
-      setTopLevelState({ selectedLensId: lens.id }, "lens_selected");
-      renderLensesStrip(lenses);
-    });
-    strip.appendChild(chip);
-  }
-}
-
 function appendMessageCard(msg, autoPlay) {
   const feed = document.getElementById("feed");
   const card = document.createElement("div");

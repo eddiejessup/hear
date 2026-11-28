@@ -27,7 +27,7 @@ export const NetworkState = Object.freeze({
   OFFLINE: "offline",
 });
 
-export const GPS_STALE_AFTER_MS = 25_000;
+const GPS_STALE_AFTER_MS = 25_000;
 
 export const appState = {
   sessionId: null,
@@ -37,7 +37,6 @@ export const appState = {
   currentConfig: null,
   configEditable: false,
   hasCustomConfig: false,
-  selectedLensId: "",
   gps: {
     status: GpsState.WAITING,
     coords: null,
@@ -85,7 +84,7 @@ export function subscribeState(listener) {
   return () => listeners.delete(listener);
 }
 
-export function notifyStateChange(changeTag = "update") {
+function notifyStateChange(changeTag = "update") {
   for (const listener of listeners) {
     try {
       listener(appState, changeTag);
@@ -117,7 +116,7 @@ export function isPausedAudio(state = appState) {
   return state.playback.status === PlaybackState.PAUSED;
 }
 
-export function isGpsStale(state = appState, nowMs = Date.now()) {
+function isGpsStale(state = appState, nowMs = Date.now()) {
   if (state.gps.simulated || !state.gps.lastFixAt) return false;
   return nowMs - state.gps.lastFixAt > GPS_STALE_AFTER_MS;
 }

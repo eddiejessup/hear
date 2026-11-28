@@ -56,12 +56,6 @@ class HearPrefs(context: Context) {
       prefs.edit { putBoolean(KEY_AUTO_TRIGGER, value) }
     }
 
-  var selectedLensId: String
-    get() = prefs.getString(KEY_SELECTED_LENS_ID, "")?.trim().orEmpty()
-    set(value) {
-      prefs.edit { putString(KEY_SELECTED_LENS_ID, value.trim()) }
-    }
-
   var playbackSpeed: Float
     get() = prefs.getFloat(KEY_PLAYBACK_SPEED, 1.0f).coerceIn(0.5f, 2.5f)
     set(value) {
@@ -73,7 +67,6 @@ class HearPrefs(context: Context) {
     clientId: String?,
     profileId: String?,
     autoTrigger: Boolean,
-    selectedLensId: String?,
   ) {
     prefs.edit {
       if (!token.isNullOrBlank()) {
@@ -84,7 +77,6 @@ class HearPrefs(context: Context) {
       }
       putString(KEY_PROFILE_ID, profileId.orEmpty().trim())
       putBoolean(KEY_AUTO_TRIGGER, autoTrigger)
-      putString(KEY_SELECTED_LENS_ID, selectedLensId.orEmpty().trim())
     }
   }
 
@@ -109,7 +101,6 @@ class HearPrefs(context: Context) {
     private const val KEY_CLIENT_ID = "client_id"
     private const val KEY_PROFILE_ID = "profile_id"
     private const val KEY_AUTO_TRIGGER = "auto_trigger_enabled"
-    private const val KEY_SELECTED_LENS_ID = "selected_lens_id"
     private const val KEY_PLAYBACK_SPEED = "playback_speed"
 
     const val DEFAULT_SERVER_URL = "http://127.0.0.1:8000"

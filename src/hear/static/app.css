@@ -189,7 +189,7 @@ header {
   white-space: nowrap;
 }
 
-/* Controls & Lens Selector */
+/* Primary Controls */
 .controls-section {
   background: var(--panel);
   border-bottom: 1px solid var(--border);
@@ -198,35 +198,6 @@ header {
   display: flex;
   flex-direction: column;
   gap: 8px;
-}
-
-.lens-strip {
-  display: flex;
-  gap: 6px;
-  overflow-x: auto;
-  padding-bottom: 2px;
-  scrollbar-width: none;
-}
-.lens-strip::-webkit-scrollbar {
-  display: none;
-}
-
-.lens-chip {
-  background: var(--panel-alt);
-  color: var(--muted);
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  padding: 5px 11px;
-  font-size: 0.76rem;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: all 0.15s;
-}
-.lens-chip.selected {
-  background: rgba(59, 130, 246, 0.2);
-  color: #93c5fd;
-  border-color: var(--accent);
-  font-weight: 600;
 }
 
 .primary-actions {

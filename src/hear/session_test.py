@@ -47,10 +47,6 @@ def test_sample_lens_without_replacement_and_reset(walk_config: AppConfig) -> No
     assert third.id in {"econ", "pol"}
     assert len(session.used_lens_ids) == 1
 
-    # Disabled lens requested explicitly is ignored and falls back to enabled pool
-    chosen = session.sample_lens(walk_config, requested_lens_id="off")
-    assert chosen.id in {"econ", "pol"}
-
 
 def test_failed_gemini_turn_does_not_mutate_used_lens_ids(walk_config: AppConfig) -> None:
     cfg = walk_config

@@ -148,11 +148,11 @@ class WalkService : MediaSessionService() {
         }
 
         override fun seekToNext() {
-          triggerNarration(reason = "earbud_nexttrack", lensId = prefs.selectedLensId.ifBlank { null })
+          triggerNarration(reason = "earbud_nexttrack")
         }
 
         override fun seekToNextMediaItem() {
-          triggerNarration(reason = "earbud_nexttrack", lensId = prefs.selectedLensId.ifBlank { null })
+          triggerNarration(reason = "earbud_nexttrack")
         }
 
         override fun seekToPrevious() {
@@ -212,8 +212,7 @@ class WalkService : MediaSessionService() {
       ACTION_STOP_WALK -> stopWalk()
       ACTION_TRIGGER_NARRATION -> {
         val reason = intent.getStringExtra(EXTRA_REASON) ?: "manual"
-        val lensId = intent.getStringExtra(EXTRA_LENS_ID)?.ifBlank { null }
-        triggerNarration(reason = reason, lensId = lensId)
+        triggerNarration(reason = reason)
       }
       ACTION_PLAY_AUDIO -> {
         val url = intent.getStringExtra(EXTRA_AUDIO_URL).orEmpty()
@@ -360,13 +359,17 @@ class WalkService : MediaSessionService() {
       }
   }
 
+  private fun isPlayerPaused(): Boolean =
+    !exoPlayer.isPlaying &&
+      exoPlayer.playbackState == Player.STATE_READY &&
+      exoPlayer.currentPosition > 0L
+
   private fun shouldSendPeriodicPing(loc: Location): Boolean {
     val autoEnabled = prefs.autoTriggerEnabled
     if (autoEnabled) return true
     val snap = lastPingSnapshot ?: return true
     val playing = exoPlayer.isPlaying
-    val paused =
-      !playing && exoPlayer.playbackState == Player.STATE_READY && exoPlayer.currentPosition > 0L
+    val paused = isPlayerPaused()
     if (
       snap.isPlayingAudio != playing ||
         snap.isPausedAudio != paused ||
@@ -390,10 +393,7 @@ class WalkService : MediaSessionService() {
     pingInFlight = true
     try {
       val playing = exoPlayer.isPlaying
-      val paused =
-        !playing &&
-          exoPlayer.playbackState == Player.STATE_READY &&
-          exoPlayer.currentPosition > 0L
+      val paused = isPlayerPaused()
 
       val result =
         api.ping(
@@ -435,7 +435,6 @@ class WalkService : MediaSessionService() {
           ) {
             triggerNarration(
               reason = ping.triggerReason ?: "auto",
-              lensId = prefs.selectedLensId.ifBlank { null },
             )
           }
         },
@@ -449,7 +448,7 @@ class WalkService : MediaSessionService() {
     }
   }
 
-  private fun triggerNarration(reason: String, lensId: String?) {
+  private fun triggerNarration(reason: String) {
     if (narrationInFlight) return
     narrationInFlight = true
     _status.update { it.copy(isGenerating = true, lastError = null) }
@@ -463,7 +462,6 @@ class WalkService : MediaSessionService() {
             lat = loc?.latitude,
             lon = loc?.longitude,
             heading = if (loc != null && loc.hasBearing()) loc.bearing else null,
-            lensId = lensId,
             reason = reason,
           )
         result.fold(
@@ -528,8 +526,7 @@ class WalkService : MediaSessionService() {
         val state =
           when {
             isPlaying -> "playing"
-            exoPlayer.playbackState == Player.STATE_READY && exoPlayer.currentPosition > 0L ->
-              "paused"
+            isPlayerPaused() -> "paused"
             else -> "idle"
           }
         _status.update { it.copy(playbackState = state) }
@@ -666,7 +663,6 @@ class WalkService : MediaSessionService() {
     const val ACTION_SET_SPEED = "app.hear.companion.SET_SPEED"
 
     const val EXTRA_REASON = "reason"
-    const val EXTRA_LENS_ID = "lens_id"
     const val EXTRA_AUDIO_URL = "audio_url"
     const val EXTRA_TITLE = "title"
     const val EXTRA_SUBTITLE = "subtitle"
@@ -698,15 +694,6 @@ class WalkService : MediaSessionService() {
     fun stopWalk(context: Context) {
       if (!_status.value.isWalking) return
       context.startService(internalIntent(context, ACTION_STOP_WALK))
-    }
-
-    fun triggerNarration(context: Context, reason: String = "manual", lensId: String? = null) {
-      val intent =
-        internalIntent(context, ACTION_TRIGGER_NARRATION).apply {
-          putExtra(EXTRA_REASON, reason)
-          if (!lensId.isNullOrBlank()) putExtra(EXTRA_LENS_ID, lensId)
-        }
-      context.startService(intent)
     }
 
     fun playAudio(context: Context, audioUrl: String, title: String, subtitle: String) {

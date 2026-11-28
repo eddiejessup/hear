@@ -69,11 +69,10 @@ export function syncNativeSession(state) {
     const clientId = getClientId();
     const profileId = getActiveProfile();
     const autoTrigger = Boolean(state.device.autoTriggerEnabled);
-    const selectedLensId = state.selectedLensId || "";
-    const sig = JSON.stringify([token, clientId, profileId, autoTrigger, selectedLensId]);
+    const sig = JSON.stringify([token, clientId, profileId, autoTrigger]);
     if (sig === lastSyncedSignature) return;
     lastSyncedSignature = sig;
-    window.HearNative.syncSession?.(token, clientId, profileId, autoTrigger, selectedLensId);
+    window.HearNative.syncSession?.(token, clientId, profileId, autoTrigger);
   } catch (err) {
     console.warn("Failed to sync native session:", err);
   }

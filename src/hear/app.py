@@ -189,6 +189,17 @@ def _to_profile_summary(rec: ProfileRecord) -> ProfileSummary:
     )
 
 
+def _require_editable_profile(identity: RequestIdentity, *, anonymous_detail: str) -> str:
+    if identity.profile_id is None:
+        if identity.requested_profile_id is not None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Profile '{identity.requested_profile_id}' not found.",
+            )
+        raise HTTPException(status_code=403, detail=anonymous_detail)
+    return identity.profile_id
+
+
 @asynccontextmanager
 async def _acquire_generation_turn(session: WalkSession) -> AsyncGenerator[None]:
     try:
@@ -450,7 +461,6 @@ def create_app(
             current_location=session.current_location,
             last_trigger_location=session.last_trigger_location,
             messages=session.ui_messages,
-            used_lens_ids=session.used_lens_ids,
             trigger_status=session.compute_trigger_status(
                 cfg,
                 auto_trigger_enabled=auto_trigger_enabled,
@@ -537,8 +547,6 @@ def create_app(
                 lon=lon,
                 heading=heading,
                 geo=geo,
-                requested_lens_id=req.lens_id,
-                custom_focus=req.custom_focus,
                 reason=req.reason,
                 device_id=identity.device_id,
             )
@@ -630,22 +638,16 @@ def create_app(
     @app.put("/api/config")
     async def update_config(new_config: AppConfig, request: Request) -> UpdateConfigResponse:
         session, identity = await _get_session_and_identity(request)
-        if identity.profile_id is None:
-            if identity.requested_profile_id is not None:
-                raise HTTPException(
-                    status_code=404,
-                    detail=f"Profile '{identity.requested_profile_id}' not found.",
-                )
-            raise HTTPException(
-                status_code=403,
-                detail=(
-                    "Select or create a profile to customize configuration. "
-                    "Server defaults are read-only."
-                ),
-            )
+        profile_id = _require_editable_profile(
+            identity,
+            anonymous_detail=(
+                "Select or create a profile to customize configuration. "
+                "Server defaults are read-only."
+            ),
+        )
         try:
             saved = await asyncio.to_thread(
-                c.config_manager.save_for_profile, identity.profile_id, new_config
+                c.config_manager.save_for_profile, profile_id, new_config
             )
         except ProfileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -657,7 +659,7 @@ def create_app(
         )
         return UpdateConfigResponse(
             config=saved,
-            active_profile=identity.profile_id,
+            active_profile=profile_id,
             has_custom_config=True,
             trigger_status=session.compute_trigger_status(saved, device_id=identity.device_id),
         )
@@ -665,27 +667,19 @@ def create_app(
     @app.delete("/api/config")
     async def reset_config(request: Request) -> UpdateConfigResponse:
         session, identity = await _get_session_and_identity(request)
-        if identity.profile_id is None:
-            if identity.requested_profile_id is not None:
-                raise HTTPException(
-                    status_code=404,
-                    detail=f"Profile '{identity.requested_profile_id}' not found.",
-                )
-            raise HTTPException(
-                status_code=403,
-                detail="Select a profile to reset its configuration.",
-            )
+        profile_id = _require_editable_profile(
+            identity,
+            anonymous_detail="Select a profile to reset its configuration.",
+        )
         try:
-            default_cfg = await asyncio.to_thread(
-                c.config_manager.reset_for_profile, identity.profile_id
-            )
+            default_cfg = await asyncio.to_thread(c.config_manager.reset_for_profile, profile_id)
         except ProfileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
         await c.events.log_async(BackendEventType.CONFIG_RESET)
         return UpdateConfigResponse(
             config=default_cfg,
-            active_profile=identity.profile_id,
+            active_profile=profile_id,
             has_custom_config=False,
             trigger_status=session.compute_trigger_status(
                 default_cfg, device_id=identity.device_id

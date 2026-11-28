@@ -123,7 +123,6 @@ class HearApiClient(private val prefs: HearPrefs) {
     lat: Double?,
     lon: Double?,
     heading: Float?,
-    lensId: String?,
     reason: String,
   ): Result<NarrateResult> =
     withContext(Dispatchers.IO) {
@@ -134,9 +133,6 @@ class HearApiClient(private val prefs: HearPrefs) {
             if (lon != null) put("lon", lon)
             if (heading != null && heading.isFinite() && heading in 0f..360f) {
               put("heading", heading.toDouble())
-            }
-            if (!lensId.isNullOrBlank()) {
-              put("lens_id", lensId)
             }
             put("reason", reason)
           }
