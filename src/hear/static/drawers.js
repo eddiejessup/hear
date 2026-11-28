@@ -25,14 +25,6 @@ export function renderDebugInfo(
   { sessionId = null, activeProfile = null, deviceId = null } = {}
 ) {
   if (!info) return;
-  const badge = document.getElementById("versionBadge");
-  if (badge) {
-    const revShort =
-      info.cloud_run_revision && info.cloud_run_revision !== "local"
-        ? ` • ${info.cloud_run_revision.replace(/^hear-/, "")}`
-        : " • local";
-    badge.textContent = `${info.git_commit}${revShort}`;
-  }
   const box = document.getElementById("debugInfoBox");
   if (box) {
     const profileLabel = activeProfile ? activeProfile : "Guest (anonymous)";
