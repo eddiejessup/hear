@@ -35,46 +35,43 @@ def test_identity_sanitization() -> None:
     assert owner_display_tag("anon:dev1") == "dev1"
 
 
-def test_sample_lens_without_replacement_and_reset(walk_config: AppConfig) -> None:
+def test_sample_lens_picks_from_enabled_lenses(walk_config: AppConfig) -> None:
     session = WalkSession("anon:test")
-    first = session.sample_lens(walk_config)
-    second = session.sample_lens(walk_config)
-    assert first.id != second.id
-    assert "off" not in session.used_lens_ids
+    chosen_ids = {session.sample_lens(walk_config).id for _ in range(25)}
+    assert chosen_ids <= {"econ", "pol"}
+    assert "off" not in chosen_ids
 
-    # Pool exhausted -> resets and samples again
-    third = session.sample_lens(walk_config)
-    assert third.id in {"econ", "pol"}
-    assert len(session.used_lens_ids) == 1
+    # Fallback to all lenses when every configured lens is disabled
+    all_disabled = AppConfig(
+        lenses=[lens.model_copy(update={"enabled": False}) for lens in walk_config.lenses]
+    )
+    assert session.sample_lens(all_disabled).id in {"econ", "pol", "off"}
+
+    # Fallback to default general_history lens when no lenses are configured
+    assert session.sample_lens(AppConfig()).id == "general_history"
 
 
-def test_failed_gemini_turn_does_not_mutate_used_lens_ids(walk_config: AppConfig) -> None:
+def test_failed_gemini_turn_leaves_session_state_untouched(walk_config: AppConfig) -> None:
     cfg = walk_config
     geo = make_geo()
     fake_gemini = FakeGeminiClient(
         [
-            HTTPException(status_code=502, detail="Transient Gemini error"),
             HTTPException(status_code=502, detail="Transient Gemini error"),
             GeminiTextResult(text="Recovered narration.", search_queries=[], sources=[]),
         ]
     )
     session = WalkSession("anon:test_fail_lens", gemini=fake_gemini)
 
-    # Failed turn on fresh session leaves used_lens_ids untouched
     with pytest.raises(HTTPException):
         asyncio.run(session.execute_narration_turn(cfg, 51.5142, -0.0885, None, geo))
-    assert session.used_lens_ids == []
+    assert session.ui_messages == []
+    assert session.gemini_contents == []
+    assert session.last_trigger_location is None
 
-    # Failed turn when pool is exhausted does NOT clear used_lens_ids
-    session.used_lens_ids = ["econ", "pol"]
-    with pytest.raises(HTTPException):
-        asyncio.run(session.execute_narration_turn(cfg, 51.5142, -0.0885, None, geo))
-    assert session.used_lens_ids == ["econ", "pol"]
-
-    # Subsequent successful turn resets the exhausted pool and records the chosen lens
     msg = asyncio.run(session.execute_narration_turn(cfg, 51.5142, -0.0885, None, geo))
     assert msg.lens is not None
-    assert session.used_lens_ids == [msg.lens.id]
+    assert len(session.ui_messages) == 1
+    assert session.last_trigger_location is not None
 
 
 def test_trigger_heuristics(walk_config: AppConfig) -> None:

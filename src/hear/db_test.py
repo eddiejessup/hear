@@ -129,7 +129,6 @@ def test_session_rehydration_owner_isolation_and_fts(db_store: HearDB) -> None:
     assert restored.profile_id == "elmo"
     assert len(restored.ui_messages) == 3
     assert len(restored.gemini_contents) == 4
-    assert restored.used_lens_ids == ["econ"]
     assert restored.last_trigger_location is not None
     assert restored.last_trigger_location.short_label == "Cornhill, City of London"
 

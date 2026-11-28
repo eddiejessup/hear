@@ -168,7 +168,6 @@ class WalkSession:
         self.last_active_at: float = time.time()
         self.gemini_contents: list[GeminiContent] = []
         self.ui_messages: list[UIMessage] = []
-        self.used_lens_ids: list[str] = []
         self.current_location: CurrentLocation | None = None
         self.last_trigger_location: TriggerLocation | None = None
         self.last_trigger_time: float | None = None
@@ -200,7 +199,6 @@ class WalkSession:
         session.last_trigger_location = persisted.last_trigger_location
         session.last_trigger_time = persisted.last_trigger_time
         session.last_audio_ended_at = persisted.last_audio_ended_at
-        session.used_lens_ids = list(persisted.used_lens_ids)
         session.ui_messages = list(persisted.ui_messages)
         session.gemini_contents = list(persisted.gemini_contents)
         return session
@@ -218,7 +216,6 @@ class WalkSession:
         self.last_active_at = self.started_at
         self.gemini_contents = []
         self.ui_messages = []
-        self.used_lens_ids = []
         self.current_location = None
         self.last_trigger_location = None
         self.last_trigger_time = None
@@ -408,7 +405,6 @@ class WalkSession:
             last_trigger_location=self.last_trigger_location,
             last_trigger_time=self.last_trigger_time,
             last_audio_ended_at=self.last_audio_ended_at,
-            used_lens_ids=list(self.used_lens_ids),
         )
 
     async def run_gemini_turn(
@@ -478,7 +474,8 @@ class WalkSession:
             tts_latency_ms=tts_latency_ms,
         )
 
-    def _select_lens(self, config: AppConfig) -> tuple[LensConfig, bool]:
+    @staticmethod
+    def sample_lens(config: AppConfig) -> LensConfig:
         all_lenses = config.lenses
         enabled_lenses = [lens for lens in all_lenses if lens.enabled]
         if not enabled_lenses:
@@ -492,24 +489,7 @@ class WalkSession:
                     ),
                 )
             ]
-
-        available = [lens for lens in enabled_lenses if lens.id not in self.used_lens_ids]
-        reset_pool = not available
-        if reset_pool:
-            available = enabled_lenses
-
-        return random.choice(available), reset_pool
-
-    def _record_lens_used(self, lens: LensConfig, *, reset_pool: bool = False) -> None:
-        if reset_pool:
-            self.used_lens_ids.clear()
-        if lens.id and lens.id not in self.used_lens_ids:
-            self.used_lens_ids.append(lens.id)
-
-    def sample_lens(self, config: AppConfig) -> LensConfig:
-        chosen, reset_pool = self._select_lens(config)
-        self._record_lens_used(chosen, reset_pool=reset_pool)
-        return chosen
+        return random.choice(enabled_lenses)
 
     def compute_trigger_status(
         self,
@@ -686,7 +666,7 @@ class WalkSession:
         reason: str | None = "manual",
         device_id: str | None = None,
     ) -> AssistantMessage:
-        lens, reset_pool = self._select_lens(config)
+        lens = self.sample_lens(config)
         location_prompt = self.build_narration_prompt(
             lat=lat,
             lon=lon,
@@ -695,7 +675,6 @@ class WalkSession:
             lens=lens,
         )
         turn = await self.run_gemini_turn(config, location_prompt, device_id=device_id)
-        self._record_lens_used(lens, reset_pool=reset_pool)
 
         self.last_trigger_location = TriggerLocation(
             lat=lat,

@@ -55,7 +55,6 @@ CREATE TABLE IF NOT EXISTS sessions (
     last_trigger_label TEXT,
     last_trigger_ts REAL,
     last_audio_ended_at REAL,
-    used_lens_ids_json TEXT NOT NULL DEFAULT '[]',
     used_axes_json TEXT NOT NULL DEFAULT '{}'
 );
 
@@ -211,7 +210,6 @@ class SessionSnapshot:
     last_trigger_location: TriggerLocation | None
     last_trigger_time: float | None
     last_audio_ended_at: float | None
-    used_lens_ids: list[str]
 
 
 @dataclass
@@ -224,7 +222,6 @@ class PersistedSessionState:
     last_trigger_location: TriggerLocation | None
     last_trigger_time: float | None
     last_audio_ended_at: float | None
-    used_lens_ids: list[str] = field(default_factory=list)
     ui_messages: list[UIMessage] = field(default_factory=list)
     gemini_contents: list[GeminiContent] = field(default_factory=list)
 
@@ -599,8 +596,8 @@ class HearDB:
             INSERT INTO sessions (
                 session_id, owner_id, profile_id, started_at, last_active_at, is_active,
                 last_trigger_lat, last_trigger_lon, last_trigger_label, last_trigger_ts,
-                last_audio_ended_at, used_lens_ids_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                last_audio_ended_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(session_id) DO UPDATE SET
                 last_active_at = excluded.last_active_at,
                 is_active = excluded.is_active,
@@ -608,8 +605,7 @@ class HearDB:
                 last_trigger_lon = excluded.last_trigger_lon,
                 last_trigger_label = excluded.last_trigger_label,
                 last_trigger_ts = excluded.last_trigger_ts,
-                last_audio_ended_at = excluded.last_audio_ended_at,
-                used_lens_ids_json = excluded.used_lens_ids_json
+                last_audio_ended_at = excluded.last_audio_ended_at
             """,
             (
                 session.session_id,
@@ -625,7 +621,6 @@ class HearDB:
                 if session.last_trigger_time is not None
                 else (trig_loc.timestamp if trig_loc else None),
                 session.last_audio_ended_at,
-                json.dumps(session.used_lens_ids),
             ),
         )
 
@@ -831,9 +826,6 @@ class HearDB:
                 ui_messages.append(_row_to_ui_message(msg_row, audio_dir=audio_dir))
                 _append_gemini_turn(gemini_contents, msg_row)
 
-            raw_lenses = _safe_json_loads(row["used_lens_ids_json"], [])
-            used_lens_ids = [str(x) for x in raw_lenses] if isinstance(raw_lenses, list) else []
-
             return PersistedSessionState(
                 session_id=session_id,
                 owner_id=owner_id,
@@ -849,7 +841,6 @@ class HearDB:
                     if row["last_audio_ended_at"] is not None
                     else None
                 ),
-                used_lens_ids=used_lens_ids,
                 ui_messages=ui_messages,
                 gemini_contents=gemini_contents,
             )
