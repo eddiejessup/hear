@@ -37,7 +37,12 @@ export const GPS_STALE_AFTER_MS = 25_000;
 
 export const appState = {
   sessionId: null,
+  activeProfile: null,
+  deviceId: null,
+  profiles: [],
   currentConfig: null,
+  configEditable: false,
+  hasCustomConfig: false,
   selectedLensId: "",
   gps: {
     status: GpsState.WAITING,
@@ -75,6 +80,7 @@ export const appState = {
     lastError: null,
   },
   device: {
+    autoTriggerEnabled: false,
     visibility: typeof document !== "undefined" ? document.visibilityState : "visible",
     pocketMode: false,
     wakeLock: WakeLockState.OFF,
@@ -187,8 +193,7 @@ export function computeTriggerGate(state = appState, nowMs = Date.now()) {
   }
 
   const trig = state.trigger.status;
-  const autoEnabled =
-    trig?.auto_trigger_enabled ?? state.currentConfig?.triggers?.auto_trigger_enabled ?? false;
+  const autoEnabled = Boolean(state.device.autoTriggerEnabled);
   if (!autoEnabled) {
     return { code: "manual", label: "Manual", tone: "muted" };
   }

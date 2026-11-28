@@ -78,7 +78,6 @@ def make_geo(
 def make_walk_config() -> AppConfig:
     return AppConfig(
         triggers=TriggersConfig(
-            auto_trigger_enabled=True,
             min_distance_meters=120.0,
             min_cooldown_seconds=90.0,
             max_silence_seconds=300.0,

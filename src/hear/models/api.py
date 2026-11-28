@@ -43,6 +43,7 @@ class PingRequest(HearModel):
     accuracy: float | None = Field(default=None, ge=0.0)
     heading: float | None = Field(default=None, ge=0.0, le=360.0)
     speed: float | None = Field(default=None, ge=0.0)
+    auto_trigger_enabled: bool = False
     is_playing_audio: bool = False
     is_paused_audio: bool = False
     audio_just_ended: bool = False
@@ -78,8 +79,34 @@ class ChatRequest(HearModel):
     lon: float | None = Field(default=None, ge=-180.0, le=180.0)
 
 
+class ProfileSummary(HearModel):
+    profile_id: str
+    has_custom_config: bool
+    created_at: float
+    updated_at: float
+
+
+class CreateProfileRequest(HearModel):
+    profile_id: str = Field(min_length=1, max_length=48)
+    clone_from: str | None = Field(default=None, max_length=48)
+
+
+class ProfilesResponse(HearModel):
+    profiles: list[ProfileSummary]
+
+
+class ConfigResponse(HearModel):
+    config: AppConfig
+    active_profile: str | None
+    is_editable: bool
+    has_custom_config: bool
+
+
 class StateResponse(HearModel):
     session_id: str
+    active_profile: str | None
+    device_id: str
+    owner_id: str
     has_api_key: bool
     current_location: CurrentLocation | None
     last_trigger_location: TriggerLocation | None
@@ -87,6 +114,9 @@ class StateResponse(HearModel):
     used_lens_ids: list[str]
     trigger_status: TriggerStatus
     config: AppConfig
+    config_editable: bool
+    has_custom_config: bool
+    profiles: list[ProfileSummary]
     debug_info: DebugInfo
 
 
@@ -108,6 +138,8 @@ class ChatResponse(HearModel):
 
 class UpdateConfigResponse(HearModel):
     config: AppConfig
+    active_profile: str
+    has_custom_config: bool
     trigger_status: TriggerStatus
 
 

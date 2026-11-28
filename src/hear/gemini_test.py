@@ -250,7 +250,7 @@ def test_gemini_usage_metadata_parsed_and_logged_on_completion_events(
             ),
         ]
     )
-    sess = WalkSession(client_id="elmo", store=db_store, gemini=fake_gemini)
+    sess = WalkSession(owner_id="profile:elmo", store=db_store, gemini=fake_gemini)
     sess.reset()
     cfg = AppConfig(
         gemini=GeminiConfig(
@@ -277,7 +277,7 @@ def test_gemini_usage_metadata_parsed_and_logged_on_completion_events(
 
     events = {
         e["event_type"]: e["payload"]
-        for e in db_store.get_recent_events(client_id="elmo", session_id=sess.session_id)
+        for e in db_store.get_recent_events(profile_id="elmo", session_id=sess.session_id)
     }
     nar = events[BackendEventType.NARRATION_COMPLETED]
     assert nar["thinking_level"] == "medium"
@@ -308,7 +308,7 @@ def test_event_logger_contextvar_correlation_and_malformed_text_json(
         http_client=mock_http,
         event_logger=ev_logger,
     )
-    with bind_event_context(client_id="elmo"):
+    with bind_event_context(owner_id="profile:elmo", profile_id="elmo", device_id="dev1"):
         set_event_session_id("sess_ctx_1")
         with pytest.raises(HTTPException) as exc_info:
             asyncio.run(
@@ -320,6 +320,7 @@ def test_event_logger_contextvar_correlation_and_malformed_text_json(
             )
         assert exc_info.value.status_code == 502
 
-    events = db_store.get_recent_events(client_id="elmo", session_id="sess_ctx_1")
+    events = db_store.get_recent_events(profile_id="elmo", session_id="sess_ctx_1")
     assert len(events) == 1
     assert events[0]["event_type"] == BackendEventType.GEMINI_TEXT_ERROR
+    assert events[0]["device_id"] == "dev1"

@@ -1,6 +1,11 @@
-import { apiFetch } from "./api.js";
+import { apiFetch, getActiveProfile, getAutoTriggerEnabled, setActiveProfile } from "./api.js";
 import { createAudioController } from "./audio.js";
-import { createDrawersController, renderDebugInfo, updateAutoTriggerButton } from "./drawers.js";
+import {
+  createDrawersController,
+  renderDebugInfo,
+  updateAutoTriggerButton,
+  updateProfileBadge,
+} from "./drawers.js";
 import {
   approxDistanceMeters,
   appState,
@@ -26,6 +31,35 @@ const mainAudio = document.getElementById("mainAudio");
 const audioBar = document.getElementById("audioBar");
 const speedBtn = document.getElementById("speedBtn");
 
+const VISIBILITY_SYNC_MIN_INTERVAL_MS = 10_000;
+let lastStateSyncAt = 0;
+let profileEpoch = 0;
+let syncSeq = 0;
+let renderedSessionId = null;
+let renderedMessageIds = [];
+let lastRenderedFeedSignature = null;
+
+function bumpProfileEpoch() {
+  profileEpoch += 1;
+  return profileEpoch;
+}
+
+function recordSessionReset(sessionId) {
+  renderedSessionId = sessionId || null;
+  renderedMessageIds = [];
+  lastRenderedFeedSignature = buildFeedSignature(renderedSessionId, renderedMessageIds);
+}
+
+function recordAppendedMessages(...msgs) {
+  for (const msg of msgs) {
+    if (msg?.id) {
+      renderedMessageIds.push(msg.id);
+    }
+  }
+  renderedSessionId = appState.sessionId || renderedSessionId;
+  lastRenderedFeedSignature = buildFeedSignature(renderedSessionId, renderedMessageIds);
+}
+
 const telemetry = createTelemetryClient({ state: appState });
 
 const audio = createAudioController({
@@ -44,9 +78,13 @@ const audio = createAudioController({
 const drawers = createDrawersController({
   state: appState,
   audio,
+  telemetry,
   renderLensesStrip,
   sendPing,
   startGpsWatch,
+  syncStateFromServer,
+  bumpProfileEpoch,
+  recordSessionReset,
 });
 
 // ---------------------------------------------------------------------------
@@ -155,6 +193,8 @@ function renderStateUI() {
         : "--";
     const speedRate = appState.playback.speeds[appState.playback.speedIdx];
     const items = [
+      ["Profile", appState.activeProfile ? appState.activeProfile : "Guest (anon)"],
+      ["Device", appState.deviceId || "--"],
       ["GPS", `${gpsStatus} • fix ${formatAgeShort(appState.gps.lastFixAt, nowMs)}`],
       ["Coords", coordStr],
       ["Gate", `${gate.code} (${gate.label})`],
@@ -170,8 +210,8 @@ function renderStateUI() {
           : `${appState.generation.status} (${appState.generation.reason || "manual"})`,
       ],
       [
-        "Device",
-        `vis:${appState.device.visibility} • wl:${appState.device.wakeLock} • pocket:${appState.device.pocketMode ? "on" : "off"}`,
+        "Device State",
+        `auto:${appState.device.autoTriggerEnabled ? "on" : "off"} • vis:${appState.device.visibility} • wl:${appState.device.wakeLock} • pocket:${appState.device.pocketMode ? "on" : "off"}`,
       ],
       [
         "Network",
@@ -221,6 +261,7 @@ function renderStateUI() {
 // Initialization & Event Wiring
 // ---------------------------------------------------------------------------
 function bindDomEvents() {
+  document.getElementById("profileBadge").addEventListener("click", drawers.openConfigDrawer);
   document.getElementById("versionBadge").addEventListener("click", drawers.openSimDrawer);
   document.getElementById("autoToggleBtn").addEventListener("click", drawers.toggleAutoTrigger);
   document.getElementById("newWalkBtn").addEventListener("click", drawers.startNewWalk);
@@ -277,14 +318,27 @@ function bindDomEvents() {
   document.getElementById("resumeGpsBtn").addEventListener("click", drawers.resumeRealGps);
   document.getElementById("simNewWalkBtn").addEventListener("click", drawers.startNewWalk);
 
-  // Config drawer events
+  // Profile & Config drawer events
   const configBackdrop = document.getElementById("configBackdrop");
   configBackdrop.addEventListener("click", (event) => {
     if (event.target === configBackdrop) drawers.closeConfigDrawer();
   });
   document.getElementById("closeConfigBtn").addEventListener("click", drawers.closeConfigDrawer);
+  document.getElementById("profileSelect").addEventListener("change", (event) => {
+    drawers.switchProfile(event.target.value);
+  });
+  document
+    .getElementById("createProfileBtn")
+    .addEventListener("click", drawers.createProfileFromInput);
+  document.getElementById("newProfileInput").addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      drawers.createProfileFromInput();
+    }
+  });
   document.getElementById("addLensBtn").addEventListener("click", drawers.addLensRow);
   document.getElementById("saveConfigBtn").addEventListener("click", drawers.saveConfigToServer);
+  document.getElementById("resetConfigBtn").addEventListener("click", drawers.resetConfigToDefault);
   document.getElementById("cfgLensesList").addEventListener("click", (event) => {
     const removeBtn = event.target.closest(".lens-remove-btn");
     if (removeBtn) {
@@ -296,8 +350,13 @@ function bindDomEvents() {
   document.addEventListener("visibilitychange", () => {
     const visibility = document.visibilityState;
     patchSection("device", { visibility }, "visibility_change");
-    if (visibility === "visible" && appState.device.pocketMode) {
-      requestScreenWakeLock();
+    if (visibility === "visible") {
+      if (appState.device.pocketMode) {
+        requestScreenWakeLock();
+      }
+      if (!isGenerating() && Date.now() - lastStateSyncAt > VISIBILITY_SYNC_MIN_INTERVAL_MS) {
+        syncStateFromServer();
+      }
     }
   });
   window.addEventListener("online", () => {
@@ -310,13 +369,18 @@ function bindDomEvents() {
 }
 
 async function init() {
+  const initialAuto = getAutoTriggerEnabled();
+  patchSection("device", { autoTriggerEnabled: initialAuto }, "init_device_prefs");
+  updateAutoTriggerButton(initialAuto);
+  updateProfileBadge(getActiveProfile() || null);
+
   subscribeState(() => renderStateUI());
   bindDomEvents();
   audio.setupAudioEvents();
   audio.setupMediaSession();
   telemetry.start();
   renderStateUI();
-  await fetchInitialState();
+  await syncStateFromServer({ forceFeedRender: true });
   telemetry.flush();
   startGpsWatch();
   setInterval(periodicPing, 6000);
@@ -328,11 +392,41 @@ async function init() {
   }, 1000);
 }
 
-async function fetchInitialState() {
+function buildFeedSignature(sessionId, messageIds) {
+  return `${sessionId || ""}::${(messageIds || []).join(",")}`;
+}
+
+function renderFeedMessages(messages) {
+  const feed = document.getElementById("feed");
+  feed.innerHTML = `
+    <div id="emptyState" class="empty-state">
+      Walk freely or tap <strong>Tell me about here</strong>.<br /><br />
+      Double-tap <strong>Next Track</strong> on your Pixel Buds at any time to trigger a narration hands-free, or steer the agent below.
+    </div>
+  `;
+  if (messages && messages.length > 0) {
+    document.getElementById("emptyState").style.display = "none";
+    for (const msg of messages) {
+      appendMessageCard(msg, false);
+    }
+  }
+}
+
+async function syncStateFromServer({ forceFeedRender = false } = {}) {
+  const reqEpoch = profileEpoch;
+  const reqSeq = ++syncSeq;
+  const requestedProfile = getActiveProfile();
   try {
-    const res = await apiFetch("/api/state");
+    const autoParam = appState.device.autoTriggerEnabled ? "true" : "false";
+    const res = await apiFetch(`/api/state?auto_trigger_enabled=${autoParam}`);
+    if (reqEpoch !== profileEpoch || reqSeq !== syncSeq) {
+      return false;
+    }
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
+      if (reqEpoch !== profileEpoch || reqSeq !== syncSeq) {
+        return false;
+      }
       patchSection(
         "network",
         { status: NetworkState.ERROR, lastError: `HTTP ${res.status}` },
@@ -343,52 +437,88 @@ async function fetchInitialState() {
         { endpoint: "/api/state", status_code: res.status, detail: err.detail || res.statusText },
         TelemetryLevel.ERROR
       );
-      addSystemBanner(`⚠️ ${err.detail || res.statusText}`);
-      return;
+      if (forceFeedRender) {
+        addSystemBanner(`⚠️ ${err.detail || res.statusText}`);
+      }
+      return false;
     }
+
     const data = await res.json();
-    setTopLevelState({ sessionId: data.session_id, currentConfig: data.config }, "initial_state");
-    patchSection("network", { status: NetworkState.OK, lastError: null }, "initial_state");
-    patchSection(
-      "trigger",
-      { status: data.trigger_status, updatedAt: Date.now() },
-      "initial_state"
+    if (reqEpoch !== profileEpoch || reqSeq !== syncSeq) {
+      return false;
+    }
+    lastStateSyncAt = Date.now();
+
+    let staleProfileNotice = null;
+    if (requestedProfile && !data.active_profile) {
+      setActiveProfile(null);
+      staleProfileNotice = `Profile "${requestedProfile}" was not found on the server; switched to Guest mode.`;
+    }
+
+    setTopLevelState(
+      {
+        sessionId: data.session_id,
+        activeProfile: data.active_profile,
+        deviceId: data.device_id,
+        profiles: data.profiles || [],
+        currentConfig: data.config,
+        configEditable: Boolean(data.config_editable),
+        hasCustomConfig: Boolean(data.has_custom_config),
+      },
+      "state_synced"
     );
-    renderLensesStrip(appState.currentConfig.lenses || []);
-    updateAutoTriggerButton(appState.currentConfig.triggers?.auto_trigger_enabled ?? true);
-    renderDebugInfo(data.debug_info, data.session_id);
+    patchSection("network", { status: NetworkState.OK, lastError: null }, "state_synced");
+    patchSection("trigger", { status: data.trigger_status, updatedAt: Date.now() }, "state_synced");
 
-    if (!data.has_api_key) {
-      addSystemBanner(
-        "⚠️ GEMINI_API_KEY is not set on the server. Set GEMINI_API_KEY in your environment or .env file."
-      );
+    updateProfileBadge(data.active_profile);
+    renderLensesStrip(appState.currentConfig?.lenses || []);
+    renderDebugInfo(data.debug_info, {
+      sessionId: data.session_id,
+      activeProfile: data.active_profile,
+      deviceId: data.device_id,
+    });
+
+    if (!appState.gps.simulated && !appState.gps.lastFixAt) {
+      patchSection("gps", { coords: data.current_location || null }, "initial_location");
     }
 
-    if (data.current_location) {
-      patchSection("gps", { coords: data.current_location }, "initial_location");
-    }
+    const msgIds = (data.messages || []).map((m) => m.id || "");
+    const nextSig = buildFeedSignature(data.session_id, msgIds);
+    if (forceFeedRender || nextSig !== lastRenderedFeedSignature) {
+      renderFeedMessages(data.messages || []);
+      renderedSessionId = data.session_id || null;
+      renderedMessageIds = msgIds;
+      lastRenderedFeedSignature = nextSig;
 
-    if (data.messages && data.messages.length > 0) {
-      document.getElementById("emptyState").style.display = "none";
-      for (const msg of data.messages) {
-        appendMessageCard(msg, false);
+      if (staleProfileNotice) {
+        addSystemBanner(`ℹ️ ${staleProfileNotice}`);
+      }
+      if (!data.has_api_key) {
+        addSystemBanner(
+          "⚠️ GEMINI_API_KEY is not set on the server. Set GEMINI_API_KEY in your environment or .env file."
+        );
       }
     }
+    return true;
   } catch (err) {
-    console.error("Failed to load initial state:", err);
+    if (reqEpoch !== profileEpoch || reqSeq !== syncSeq) {
+      return false;
+    }
+    console.error("Failed to sync state:", err);
     patchSection(
       "network",
       {
         status: navigator.onLine === false ? NetworkState.OFFLINE : NetworkState.ERROR,
-        lastError: err?.message || "init_failed",
+        lastError: err?.message || "state_sync_failed",
       },
       "state_error"
     );
     telemetry.track(
       FrontendEventType.API_ERROR,
-      { endpoint: "/api/state", error: err?.message || "init_failed" },
+      { endpoint: "/api/state", error: err?.message || "state_sync_failed" },
       TelemetryLevel.ERROR
     );
+    return false;
   }
 }
 
@@ -456,7 +586,7 @@ async function periodicPing() {
   if (!coords || isGenerating()) return;
   const gpsStatus = getEffectiveGpsStatus(appState);
   if (gpsStatus !== GpsState.ACTIVE && gpsStatus !== GpsState.SIMULATED) return;
-  const autoEnabled = appState.currentConfig?.triggers?.auto_trigger_enabled ?? false;
+  const autoEnabled = Boolean(appState.device.autoTriggerEnabled);
   const playing = isPlayingAudio();
   const paused = isPausedAudio();
   const snap = appState.network.lastPingSnapshot;
@@ -465,6 +595,7 @@ async function periodicPing() {
     snap &&
     snap.isPlayingAudio === playing &&
     snap.isPausedAudio === paused &&
+    snap.autoTriggerEnabled === autoEnabled &&
     approxDistanceMeters(coords.lat, coords.lon, snap.lat, snap.lon) < 3.0
   ) {
     return;
@@ -477,6 +608,8 @@ async function sendPing(audioJustEnded = false) {
   if (!coords) return;
   if (appState.network.pingInFlight && !audioJustEnded) return;
   appState.network.pingInFlight = true;
+  const reqEpoch = profileEpoch;
+  const autoEnabled = Boolean(appState.device.autoTriggerEnabled);
   const playing = isPlayingAudio();
   const paused = isPausedAudio();
   try {
@@ -489,11 +622,13 @@ async function sendPing(audioJustEnded = false) {
         accuracy: normalizeNonNegative(coords.accuracy),
         heading: normalizeHeading(coords.heading),
         speed: normalizeNonNegative(coords.speed),
+        auto_trigger_enabled: autoEnabled,
         is_playing_audio: playing,
         is_paused_audio: paused,
         audio_just_ended: audioJustEnded,
       }),
     });
+    if (reqEpoch !== profileEpoch) return;
     if (!res.ok) {
       patchSection(
         "network",
@@ -508,6 +643,7 @@ async function sendPing(audioJustEnded = false) {
       return;
     }
     const data = await res.json();
+    if (reqEpoch !== profileEpoch) return;
     const nowMs = Date.now();
     if (data.location?.short_label && appState.gps.coords) {
       patchSection(
@@ -525,6 +661,7 @@ async function sendPing(audioJustEnded = false) {
         lastPingSnapshot: {
           lat: coords.lat,
           lon: coords.lon,
+          autoTriggerEnabled: autoEnabled,
           isPlayingAudio: playing,
           isPausedAudio: paused,
         },
@@ -535,7 +672,13 @@ async function sendPing(audioJustEnded = false) {
 
     const liveGpsStatus = getEffectiveGpsStatus(appState, nowMs);
     const gpsReady = liveGpsStatus === GpsState.ACTIVE || liveGpsStatus === GpsState.SIMULATED;
-    if (data.trigger_status?.should_trigger && gpsReady && !isGenerating() && !isPlayingAudio()) {
+    if (
+      autoEnabled &&
+      data.trigger_status?.should_trigger &&
+      gpsReady &&
+      !isGenerating() &&
+      !isPlayingAudio()
+    ) {
       triggerNarration(data.trigger_status.trigger_reason || "auto");
     }
   } catch (err) {
@@ -587,6 +730,7 @@ async function triggerNarration(reason = "manual") {
   btn.disabled = true;
   btn.innerHTML = `<span>⏳ Researching &amp; generating audio…</span>`;
 
+  const reqEpoch = profileEpoch;
   try {
     const res = await apiFetch("/api/narrate", {
       method: "POST",
@@ -601,6 +745,7 @@ async function triggerNarration(reason = "manual") {
     });
 
     const data = await res.json().catch(() => ({}));
+    if (reqEpoch !== profileEpoch) return;
     if (!res.ok) {
       if (res.status !== 409) {
         patchSection(
@@ -630,6 +775,7 @@ async function triggerNarration(reason = "manual") {
     patchSection("network", { status: NetworkState.OK, lastError: null }, "narration_ok");
     patchSection("trigger", { status: data.trigger_status, updatedAt: Date.now() }, "narration_ok");
     appendMessageCard(data.message, true);
+    recordAppendedMessages(data.message);
   } catch (err) {
     patchSection(
       "network",
@@ -682,6 +828,7 @@ async function sendChat(event) {
     false
   );
 
+  const reqEpoch = profileEpoch;
   try {
     const res = await apiFetch("/api/chat", {
       method: "POST",
@@ -693,6 +840,7 @@ async function sendChat(event) {
       }),
     });
     const data = await res.json().catch(() => ({}));
+    if (reqEpoch !== profileEpoch) return;
     if (!res.ok) {
       userCard?.remove();
       input.value = text;
@@ -724,6 +872,7 @@ async function sendChat(event) {
     patchSection("network", { status: NetworkState.OK, lastError: null }, "chat_ok");
     patchSection("trigger", { status: data.trigger_status, updatedAt: Date.now() }, "chat_ok");
     appendMessageCard(data.assistant_message, true);
+    recordAppendedMessages(data.user_message, data.assistant_message);
   } catch (err) {
     userCard?.remove();
     input.value = text;
@@ -755,6 +904,14 @@ async function sendChat(event) {
 // UI Rendering
 // ---------------------------------------------------------------------------
 function renderLensesStrip(lenses) {
+  const enabledLenses = (lenses || []).filter((lens) => lens.enabled !== false);
+  if (
+    appState.selectedLensId &&
+    !enabledLenses.some((lens) => lens.id === appState.selectedLensId)
+  ) {
+    setTopLevelState({ selectedLensId: "" }, "lens_reset");
+  }
+
   const strip = document.getElementById("lensStrip");
   strip.innerHTML = "";
 
@@ -767,8 +924,7 @@ function renderLensesStrip(lenses) {
   });
   strip.appendChild(randomChip);
 
-  for (const lens of lenses) {
-    if (lens.enabled === false) continue;
+  for (const lens of enabledLenses) {
     const chip = document.createElement("button");
     chip.className = `lens-chip ${appState.selectedLensId === lens.id ? "selected" : ""}`;
     chip.textContent = lens.name;

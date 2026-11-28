@@ -37,12 +37,15 @@ from hear.models.session import (
 )
 
 MAX_ACTIVE_SESSIONS = 64
+MAX_TRACKED_DEVICES_PER_SESSION = 32
 PAUSE_HOLD_MAX_SECONDS = 180.0
 PAUSE_HOLD_MAX_DISTANCE_METERS = 150.0
 INITIAL_LOCATION_CHAT_GRACE_SECONDS = 15.0
 LOCATION_SAMPLE_MIN_DISTANCE_METERS = 20.0
 LOCATION_SAMPLE_MIN_INTERVAL_SECONDS = 30.0
-_SAFE_CLIENT_ID_RE = re.compile(r"[^a-zA-Z0-9_-]+")
+_SAFE_ID_RE = re.compile(r"[^a-z0-9_-]+")
+_OWNER_PROFILE_PREFIX = "profile:"
+_OWNER_ANON_PREFIX = "anon:"
 
 
 class SessionBusyError(Exception):
@@ -56,6 +59,17 @@ class TurnResult:
     timestamp: float
     llm_latency_ms: int
     tts_latency_ms: int | None
+
+
+@dataclass
+class DevicePlaybackState:
+    auto_trigger_enabled: bool = False
+    is_playing_audio: bool = False
+    is_paused_audio: bool = False
+    paused_at: float | None = None
+    paused_location: tuple[float, float] | None = None
+    current_location: CurrentLocation | None = None
+    last_seen_at: float = 0.0
 
 
 class TextAndTtsClient(Protocol):
@@ -78,23 +92,72 @@ class TextAndTtsClient(Protocol):
     ) -> str | None: ...
 
 
-def sanitize_client_id(raw_client_id: str | None) -> str:
-    if not raw_client_id:
+def sanitize_device_id(raw_device_id: str | None) -> str:
+    if not raw_device_id:
         return "default"
-    cleaned = _SAFE_CLIENT_ID_RE.sub("", raw_client_id.strip())[:48]
+    cleaned = _SAFE_ID_RE.sub("", raw_device_id.strip().lower())[:48]
     return cleaned or "default"
+
+
+def sanitize_profile_id(raw_profile_id: str | None) -> str | None:
+    if not raw_profile_id:
+        return None
+    cleaned = _SAFE_ID_RE.sub("", raw_profile_id.strip().lower())[:48]
+    return cleaned or None
+
+
+def make_owner_id(*, profile_id: str | None = None, device_id: str = "default") -> str:
+    clean_profile = sanitize_profile_id(profile_id)
+    if clean_profile is not None:
+        return f"{_OWNER_PROFILE_PREFIX}{clean_profile}"
+    return f"{_OWNER_ANON_PREFIX}{sanitize_device_id(device_id)}"
+
+
+def sanitize_owner_id(raw_owner_id: str | None) -> str:
+    if not raw_owner_id:
+        return make_owner_id()
+    stripped = raw_owner_id.strip()
+    lower = stripped.lower()
+    if lower.startswith(_OWNER_PROFILE_PREFIX):
+        pid = sanitize_profile_id(stripped[len(_OWNER_PROFILE_PREFIX) :])
+        return f"{_OWNER_PROFILE_PREFIX}{pid}" if pid else make_owner_id()
+    if lower.startswith(_OWNER_ANON_PREFIX):
+        did = sanitize_device_id(stripped[len(_OWNER_ANON_PREFIX) :])
+        return f"{_OWNER_ANON_PREFIX}{did}"
+    return f"{_OWNER_ANON_PREFIX}{sanitize_device_id(stripped)}"
+
+
+def owner_display_tag(owner_id: str) -> str:
+    if owner_id.startswith(_OWNER_PROFILE_PREFIX):
+        return owner_id[len(_OWNER_PROFILE_PREFIX) :]
+    if owner_id.startswith(_OWNER_ANON_PREFIX):
+        return owner_id[len(_OWNER_ANON_PREFIX) :]
+    return owner_id
 
 
 class WalkSession:
     def __init__(
         self,
-        client_id: str = "default",
+        owner_id: str = "anon:default",
         *,
+        profile_id: str | None = None,
         store: HearDB | None = None,
         gemini: TextAndTtsClient | None = None,
         event_logger: EventLogger | None = None,
     ) -> None:
-        self.client_id: str = sanitize_client_id(client_id)
+        resolved_profile = sanitize_profile_id(profile_id)
+        if resolved_profile is not None and owner_id == "anon:default":
+            self.owner_id = make_owner_id(profile_id=resolved_profile)
+            self.profile_id: str | None = resolved_profile
+        else:
+            self.owner_id = sanitize_owner_id(owner_id)
+            if resolved_profile is not None:
+                self.profile_id = resolved_profile
+            elif self.owner_id.startswith(_OWNER_PROFILE_PREFIX):
+                self.profile_id = self.owner_id[len(_OWNER_PROFILE_PREFIX) :]
+            else:
+                self.profile_id = None
+
         self._store: HearDB | None = store
         self._gemini: TextAndTtsClient | None = gemini
         self._events: EventLogger = (
@@ -112,10 +175,7 @@ class WalkSession:
         self.last_trigger_time: float | None = None
         self.last_audio_ended_at: float | None = None
         self.is_generating: bool = False
-        self.is_playing_audio: bool = False
-        self.is_paused_audio: bool = False
-        self.paused_at: float | None = None
-        self.paused_location: tuple[float, float] | None = None
+        self._device_playback: dict[str, DevicePlaybackState] = {}
         self._last_recorded_loc: tuple[float, float, float] | None = None
         self.reset(persist_deactivate=False)
 
@@ -129,7 +189,8 @@ class WalkSession:
         event_logger: EventLogger | None = None,
     ) -> WalkSession:
         session = cls(
-            client_id=persisted.client_id,
+            owner_id=persisted.owner_id,
+            profile_id=persisted.profile_id,
             store=store,
             gemini=gemini,
             event_logger=event_logger,
@@ -151,7 +212,7 @@ class WalkSession:
             self._store.mark_session_inactive(previous_id)
 
         ts = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
-        suffix = self.client_id[:8]
+        suffix = owner_display_tag(self.owner_id)[:8]
         tag = uuid.uuid4().hex[:6]
         self.session_id = f"{ts}_{suffix}_{tag}" if suffix != "default" else f"{ts}_{tag}"
         self.started_at = time.time()
@@ -164,10 +225,13 @@ class WalkSession:
         self.last_trigger_time = None
         self.last_audio_ended_at = None
         self.is_generating = False
-        self.is_playing_audio = False
-        self.is_paused_audio = False
-        self.paused_at = None
-        self.paused_location = None
+        self._device_playback = {
+            dev_id: DevicePlaybackState(
+                auto_trigger_enabled=pb.auto_trigger_enabled,
+                last_seen_at=pb.last_seen_at,
+            )
+            for dev_id, pb in self._device_playback.items()
+        }
         self._last_recorded_loc = None
 
     async def reset_async(self) -> str:
@@ -178,6 +242,37 @@ class WalkSession:
         self.reset(persist_deactivate=False)
         return previous_id
 
+    def _get_device_playback(self, device_id: str, *, now: float) -> DevicePlaybackState:
+        key = sanitize_device_id(device_id)
+        state = self._device_playback.get(key)
+        if state is None:
+            if len(self._device_playback) >= MAX_TRACKED_DEVICES_PER_SESSION:
+                oldest = min(
+                    self._device_playback,
+                    key=lambda k: self._device_playback[k].last_seen_at,
+                )
+                self._device_playback.pop(oldest, None)
+            state = DevicePlaybackState(last_seen_at=now)
+            self._device_playback[key] = state
+        else:
+            state.last_seen_at = now
+        return state
+
+    def get_device_playback(self, device_id: str = "default") -> DevicePlaybackState | None:
+        return self._device_playback.get(sanitize_device_id(device_id))
+
+    def set_device_auto_trigger(
+        self, device_id: str, enabled: bool, *, now: float | None = None
+    ) -> None:
+        ts = now if now is not None else time.time()
+        playback = self._get_device_playback(device_id, now=ts)
+        playback.auto_trigger_enabled = enabled
+
+    def update_device_location(self, loc: CurrentLocation, *, device_id: str = "default") -> None:
+        self.current_location = loc
+        playback = self._get_device_playback(device_id, now=loc.timestamp)
+        playback.current_location = loc
+
     def should_record_location_sample(self, lat: float, lon: float, now: float) -> bool:
         if self._last_recorded_loc is None:
             return True
@@ -186,7 +281,9 @@ class WalkSession:
             return True
         return haversine_meters(prev_lat, prev_lon, lat, lon) >= LOCATION_SAMPLE_MIN_DISTANCE_METERS
 
-    async def record_location_sample_if_needed(self, loc: CurrentLocation) -> bool:
+    async def record_location_sample_if_needed(
+        self, loc: CurrentLocation, *, device_id: str | None = None
+    ) -> bool:
         if self._store is None:
             return False
         if not self.should_record_location_sample(loc.lat, loc.lon, loc.timestamp):
@@ -195,7 +292,9 @@ class WalkSession:
         await asyncio.to_thread(
             self._store.record_location_sample,
             session_id=self.session_id,
-            client_id=self.client_id,
+            owner_id=self.owner_id,
+            profile_id=self.profile_id,
+            device_id=sanitize_device_id(device_id) if device_id is not None else None,
             started_at=self.started_at,
             ts=loc.timestamp,
             lat=loc.lat,
@@ -215,26 +314,31 @@ class WalkSession:
         is_playing_audio: bool,
         is_paused_audio: bool = False,
         audio_just_ended: bool = False,
+        auto_trigger_enabled: bool | None = None,
+        device_id: str = "default",
         now: float | None = None,
     ) -> bool:
         ts = now if now is not None else time.time()
+        playback = self._get_device_playback(device_id, now=ts)
+        if auto_trigger_enabled is not None:
+            playback.auto_trigger_enabled = auto_trigger_enabled
         audio_ended_updated = False
         if audio_just_ended or (
-            self.is_playing_audio and not is_playing_audio and not is_paused_audio
+            playback.is_playing_audio and not is_playing_audio and not is_paused_audio
         ):
             self.last_audio_ended_at = ts
             audio_ended_updated = True
 
         if is_paused_audio and not is_playing_audio:
-            if not self.is_paused_audio or self.paused_at is None:
-                self.paused_at = ts
-                self.paused_location = (lat, lon)
+            if not playback.is_paused_audio or playback.paused_at is None:
+                playback.paused_at = ts
+                playback.paused_location = (lat, lon)
         else:
-            self.paused_at = None
-            self.paused_location = None
+            playback.paused_at = None
+            playback.paused_location = None
 
-        self.is_playing_audio = is_playing_audio
-        self.is_paused_audio = is_paused_audio and not is_playing_audio
+        playback.is_playing_audio = is_playing_audio
+        playback.is_paused_audio = is_paused_audio and not is_playing_audio
         return audio_ended_updated
 
     async def persist_last_audio_ended_at(self) -> None:
@@ -246,18 +350,20 @@ class WalkSession:
             self.last_audio_ended_at,
         )
 
-    def is_pause_hold_active(self, now: float) -> bool:
-        """Return True if audio is paused mid-clip and hasn't expired via time + distance."""
-        if not self.is_paused_audio:
+    def is_pause_hold_active(self, now: float, *, device_id: str = "default") -> bool:
+        """Return True if audio is paused mid-clip on this device and hasn't expired."""
+        playback = self.get_device_playback(device_id)
+        if playback is None or not playback.is_paused_audio:
             return False
-        if self.paused_at is None or self.paused_location is None or self.current_location is None:
+        loc = playback.current_location or self.current_location
+        if playback.paused_at is None or playback.paused_location is None or loc is None:
             return True
-        paused_elapsed_s = now - self.paused_at
+        paused_elapsed_s = now - playback.paused_at
         dist_from_pause_m = haversine_meters(
-            self.current_location.lat,
-            self.current_location.lon,
-            self.paused_location[0],
-            self.paused_location[1],
+            loc.lat,
+            loc.lon,
+            playback.paused_location[0],
+            playback.paused_location[1],
         )
         return not (
             paused_elapsed_s >= PAUSE_HOLD_MAX_SECONDS
@@ -269,8 +375,11 @@ class WalkSession:
         lat: float | None,
         lon: float | None,
         heading: float | None = None,
+        *,
+        device_id: str | None = None,
     ) -> tuple[float | None, float | None, float | None]:
-        cur = self.current_location
+        playback = self.get_device_playback(device_id) if device_id is not None else None
+        cur = (playback.current_location if playback is not None else None) or self.current_location
         resolved_lat = lat if lat is not None else (cur.lat if cur else None)
         resolved_lon = lon if lon is not None else (cur.lon if cur else None)
         resolved_heading = heading if heading is not None else (cur.heading if cur else None)
@@ -293,7 +402,8 @@ class WalkSession:
     def _snapshot(self, *, last_active_at: float) -> SessionSnapshot:
         return SessionSnapshot(
             session_id=self.session_id,
-            client_id=self.client_id,
+            owner_id=self.owner_id,
+            profile_id=self.profile_id,
             started_at=self.started_at,
             last_active_at=last_active_at,
             last_trigger_location=self.last_trigger_location,
@@ -306,6 +416,8 @@ class WalkSession:
         self,
         config: AppConfig,
         user_prompt_text: str,
+        *,
+        device_id: str | None = None,
     ) -> TurnResult:
         """Run a Gemini text + optional TTS turn and append it to session history."""
         if self._gemini is None:
@@ -315,7 +427,12 @@ class WalkSession:
         user_turn = GeminiContent(role="user", parts=[GeminiPart(text=user_prompt_text)])
         trial_contents: list[GeminiContent] = [*self.gemini_contents, user_turn]
 
-        with bind_event_context(client_id=self.client_id, session_id=self.session_id):
+        with bind_event_context(
+            owner_id=self.owner_id,
+            profile_id=self.profile_id,
+            device_id=device_id,
+            session_id=self.session_id,
+        ):
             t_llm = time.monotonic()
             llm_result = await self._gemini.generate_text(
                 contents=trial_contents,
@@ -344,9 +461,17 @@ class WalkSession:
         self.gemini_contents = [*trial_contents, model_turn]
         self.last_trigger_time = now
         self.last_active_at = now
-        self.is_paused_audio = False
-        self.paused_at = None
-        self.paused_location = None
+        if device_id is not None:
+            target = self.get_device_playback(device_id)
+            if target is not None:
+                target.is_paused_audio = False
+                target.paused_at = None
+                target.paused_location = None
+        else:
+            for playback in self._device_playback.values():
+                playback.is_paused_audio = False
+                playback.paused_at = None
+                playback.paused_location = None
         if audio_url is None:
             self.last_audio_ended_at = now
 
@@ -376,7 +501,7 @@ class WalkSession:
             ]
 
         if requested_lens_id:
-            for lens in all_lenses:
+            for lens in enabled_lenses:
                 if lens.id == requested_lens_id:
                     return lens, False
 
@@ -398,20 +523,29 @@ class WalkSession:
         self._record_lens_used(chosen, reset_pool=reset_pool)
         return chosen
 
-    def compute_trigger_status(self, config: AppConfig) -> TriggerStatus:
+    def compute_trigger_status(
+        self,
+        config: AppConfig,
+        *,
+        auto_trigger_enabled: bool | None = None,
+        device_id: str = "default",
+    ) -> TriggerStatus:
         trig = config.triggers
-        auto_enabled = trig.auto_trigger_enabled
         min_dist_m = trig.min_distance_meters
         min_cooldown_s = trig.min_cooldown_seconds
         max_silence_s = trig.max_silence_seconds
         min_drift_m = trig.min_drift_for_silence_trigger_meters
 
         now = time.time()
+        playback = self.get_device_playback(device_id)
+        effective_loc = (
+            playback.current_location if playback is not None else None
+        ) or self.current_location
         dist_moved_m: float | None = None
-        if self.current_location and self.last_trigger_location:
+        if effective_loc and self.last_trigger_location:
             dist_moved_m = haversine_meters(
-                self.current_location.lat,
-                self.current_location.lon,
+                effective_loc.lat,
+                effective_loc.lon,
                 self.last_trigger_location.lat,
                 self.last_trigger_location.lon,
             )
@@ -430,16 +564,22 @@ class WalkSession:
         if silence_elapsed_s is not None:
             cooldown_remaining_s = max(0.0, effective_cooldown_s - silence_elapsed_s)
 
-        pause_hold_active = self.is_pause_hold_active(now)
+        effective_auto = (
+            auto_trigger_enabled
+            if auto_trigger_enabled is not None
+            else (playback.auto_trigger_enabled if playback is not None else False)
+        )
+        is_playing_audio = playback.is_playing_audio if playback is not None else False
+        pause_hold_active = self.is_pause_hold_active(now, device_id=device_id)
         should_trigger = False
         trigger_reason: str | None = None
 
         if (
-            auto_enabled
+            effective_auto
             and not self.is_generating
-            and not self.is_playing_audio
+            and not is_playing_audio
             and not pause_hold_active
-            and self.current_location
+            and effective_loc
             and cooldown_remaining_s <= 0
         ):
             if self.last_trigger_location is None:
@@ -457,7 +597,7 @@ class WalkSession:
                 trigger_reason = f"max_silence ({int(silence_elapsed_s)}s >= {int(max_silence_s)}s)"
 
         return TriggerStatus(
-            auto_trigger_enabled=auto_enabled,
+            auto_trigger_enabled=effective_auto,
             should_trigger=should_trigger,
             trigger_reason=trigger_reason,
             distance_moved_m=round(dist_moved_m, 1) if dist_moved_m is not None else None,
@@ -469,7 +609,7 @@ class WalkSession:
             min_cooldown_s=min_cooldown_s,
             max_silence_s=max_silence_s,
             is_generating=self.is_generating,
-            is_playing_audio=self.is_playing_audio,
+            is_playing_audio=is_playing_audio,
             is_paused_audio=pause_hold_active,
         )
 
@@ -529,13 +669,16 @@ class WalkSession:
         message: AssistantMessage,
         turn: TurnResult,
         short_label: str | None,
+        device_id: str | None = None,
         **extra: Any,
     ) -> None:
         usage_payload = turn.llm.usage.model_dump(exclude_none=True) if turn.llm.usage else {}
         await self._events.log_async(
             event_type,
             session_id=self.session_id,
-            client_id=self.client_id,
+            owner_id=self.owner_id,
+            profile_id=self.profile_id,
+            device_id=device_id,
             message_id=message.id,
             model=config.gemini.model,
             thinking_level=config.gemini.thinking_level,
@@ -560,6 +703,7 @@ class WalkSession:
         requested_lens_id: str | None = None,
         custom_focus: str | None = None,
         reason: str | None = "manual",
+        device_id: str | None = None,
     ) -> AssistantMessage:
         lens, reset_pool = self._select_lens(config, requested_lens_id=requested_lens_id)
         location_prompt = self.build_narration_prompt(
@@ -570,7 +714,7 @@ class WalkSession:
             lens=lens,
             custom_focus=custom_focus,
         )
-        turn = await self.run_gemini_turn(config, location_prompt)
+        turn = await self.run_gemini_turn(config, location_prompt, device_id=device_id)
         self._record_lens_used(lens, reset_pool=reset_pool)
 
         self.last_trigger_location = TriggerLocation(
@@ -604,6 +748,7 @@ class WalkSession:
             message=msg_record,
             turn=turn,
             short_label=geo.short_label,
+            device_id=device_id,
             reason=reason,
             lens_id=lens.id,
             lat=round(lat, 5),
@@ -618,6 +763,7 @@ class WalkSession:
         lat: float | None,
         lon: float | None,
         short_label: str | None,
+        device_id: str | None = None,
     ) -> tuple[UserChatMessage, AssistantMessage]:
         loc_prefix = (
             f"[User current location: {short_label} ({lat:.5f}, {lon:.5f})]\n"
@@ -631,7 +777,7 @@ class WalkSession:
             text=cleaned_message,
         )
         user_prompt_text = format_user_chat_prompt(cleaned_message, loc_prefix=loc_prefix)
-        turn = await self.run_gemini_turn(config, user_prompt_text)
+        turn = await self.run_gemini_turn(config, user_prompt_text, device_id=device_id)
 
         location = (
             MessageLocation(lat=lat, lon=lon, short_label=short_label)
@@ -664,12 +810,13 @@ class WalkSession:
             message=assistant_msg_ui,
             turn=turn,
             short_label=short_label,
+            device_id=device_id,
         )
         return user_msg_ui, assistant_msg_ui
 
 
 class SessionManager:
-    """Manages isolated WalkSession instances per client_id, backed by an optional HearDB."""
+    """Manages isolated WalkSession instances per owner_id, backed by an optional HearDB."""
 
     def __init__(
         self,
@@ -687,36 +834,89 @@ class SessionManager:
         self._gemini = gemini
         self._events = event_logger if event_logger is not None else EventLogger(store=store)
 
-    def get(self, raw_client_id: str | None) -> WalkSession:
-        client_id = sanitize_client_id(raw_client_id)
-        walk_session = self._sessions.get(client_id)
-        if walk_session is None:
-            if len(self._sessions) >= self._max_sessions:
-                oldest_key = min(
-                    self._sessions,
-                    key=lambda k: self._sessions[k].last_active_at,
-                )
-                self._sessions.pop(oldest_key, None)
+    def _store_session(self, owner_id: str, walk_session: WalkSession) -> WalkSession:
+        if len(self._sessions) >= self._max_sessions:
+            oldest_key = min(
+                self._sessions,
+                key=lambda k: self._sessions[k].last_active_at,
+            )
+            self._sessions.pop(oldest_key, None)
+        self._sessions[owner_id] = walk_session
+        return walk_session
 
+    def _build_session(
+        self,
+        owner_id: str,
+        *,
+        profile_id: str | None,
+        persisted: PersistedSessionState | None,
+    ) -> WalkSession:
+        if persisted is not None:
+            return WalkSession.from_persisted(
+                persisted,
+                store=self._store,
+                gemini=self._gemini,
+                event_logger=self._events,
+            )
+        return WalkSession(
+            owner_id=owner_id,
+            profile_id=profile_id,
+            store=self._store,
+            gemini=self._gemini,
+            event_logger=self._events,
+        )
+
+    def get(
+        self,
+        raw_owner_id: str | None,
+        *,
+        profile_id: str | None = None,
+    ) -> WalkSession:
+        owner_id = sanitize_owner_id(raw_owner_id)
+        walk_session = self._sessions.get(owner_id)
+        if walk_session is None:
             persisted = (
-                self._store.load_latest_active_session(client_id, audio_dir=self._audio_dir)
+                self._store.load_latest_active_session(owner_id, audio_dir=self._audio_dir)
                 if self._store is not None
                 else None
             )
-            if persisted is not None:
-                walk_session = WalkSession.from_persisted(
-                    persisted,
-                    store=self._store,
-                    gemini=self._gemini,
-                    event_logger=self._events,
-                )
-            else:
-                walk_session = WalkSession(
-                    client_id=client_id,
-                    store=self._store,
-                    gemini=self._gemini,
-                    event_logger=self._events,
-                )
-            self._sessions[client_id] = walk_session
+            walk_session = self._store_session(
+                owner_id,
+                self._build_session(owner_id, profile_id=profile_id, persisted=persisted),
+            )
         walk_session.last_active_at = time.time()
         return walk_session
+
+    async def get_async(
+        self,
+        raw_owner_id: str | None,
+        *,
+        profile_id: str | None = None,
+    ) -> WalkSession:
+        """Async variant of get() that offloads SQLite rehydration off the event loop."""
+        owner_id = sanitize_owner_id(raw_owner_id)
+        walk_session = self._sessions.get(owner_id)
+        if walk_session is None:
+            persisted = (
+                await asyncio.to_thread(
+                    self._store.load_latest_active_session,
+                    owner_id,
+                    audio_dir=self._audio_dir,
+                )
+                if self._store is not None
+                else None
+            )
+            # Re-check cache in case a concurrent coroutine populated it while awaiting
+            walk_session = self._sessions.get(owner_id)
+            if walk_session is None:
+                walk_session = self._store_session(
+                    owner_id,
+                    self._build_session(owner_id, profile_id=profile_id, persisted=persisted),
+                )
+        walk_session.last_active_at = time.time()
+        return walk_session
+
+    def evict(self, raw_owner_id: str | None) -> None:
+        """Remove a cached WalkSession from memory (e.g. after deleting a profile)."""
+        owner_id = sanitize_owner_id(raw_owner_id)
+        self._sessions.pop(owner_id, None)

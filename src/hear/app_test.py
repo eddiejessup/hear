@@ -36,7 +36,7 @@ def test_api_coordinate_validation_and_duplicate_narrate(tmp_path: Path) -> None
 
         # Duplicate /api/narrate or /api/chat while is_generating is True -> 409 Conflict
         container = test_app.state.container
-        sess = container.session_manager.get("testclient")
+        sess = container.session_manager.get("anon:testclient")
         sess.is_generating = True
         try:
             r_conflict = client.post(
@@ -85,6 +85,7 @@ def test_ping_endpoint_accepts_negative_gps_sentinels(tmp_path: Path) -> None:
                     "accuracy": -1,
                     "heading": -1,
                     "speed": -1,
+                    "auto_trigger_enabled": True,
                 },
             )
             assert resp.status_code == 200
@@ -92,9 +93,11 @@ def test_ping_endpoint_accepts_negative_gps_sentinels(tmp_path: Path) -> None:
             assert loc["accuracy"] is None
             assert loc["heading"] is None
             assert loc["speed"] is None
+            assert resp.json()["trigger_status"]["auto_trigger_enabled"] is True
+            assert resp.json()["trigger_status"]["should_trigger"] is True
 
 
-def test_cookie_auth_and_client_id_unquote_url_encoded_values(tmp_path: Path) -> None:
+def test_cookie_auth_and_profile_unquote_url_encoded_values(tmp_path: Path) -> None:
     special_token = "abc+def/123=45@secret:token"
     test_app = make_test_app(tmp_path / "special", auth_token=special_token)
     audio_file = test_app.state.container.paths.audio_dir / "clip.wav"
@@ -106,7 +109,7 @@ def test_cookie_auth_and_client_id_unquote_url_encoded_values(tmp_path: Path) ->
 
         state_resp = client.get("/api/state")
         assert state_resp.status_code == 200
-        assert "elmophone" in test_app.state.container.session_manager._sessions
+        assert "anon:elmophone" in test_app.state.container.session_manager._sessions
 
         audio_resp = client.get("/api/audio/clip.wav")
         assert audio_resp.status_code == 200
@@ -122,7 +125,126 @@ def test_cookie_auth_and_client_id_unquote_url_encoded_values(tmp_path: Path) ->
         assert ok_resp.status_code == 200
 
 
-def test_http_events_preserve_session_id_across_middleware(tmp_path: Path) -> None:
+def test_profiles_per_profile_config_and_cross_device_sharing(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text("system_prompt: Server Default Prompt\n", encoding="utf-8")
+    test_app = make_test_app(
+        tmp_path,
+        config_path=cfg_path,
+        auth_token=None,
+        allow_unauthenticated=True,
+    )
+    with TestClient(test_app) as client:
+        # Anonymous device sees read-only server default and cannot PUT/DELETE /api/config
+        anon_headers = {"x-hear-client-id": "device_a"}
+        s_anon = client.get("/api/state", headers=anon_headers)
+        assert s_anon.status_code == 200
+        body = s_anon.json()
+        assert body["active_profile"] is None
+        assert body["config_editable"] is False
+        assert body["config"]["system_prompt"] == "Server Default Prompt"
+
+        r_forbidden_put = client.put(
+            "/api/config",
+            headers=anon_headers,
+            json=AppConfig(system_prompt="Hack default").model_dump(),
+        )
+        assert r_forbidden_put.status_code == 403
+        assert client.delete("/api/config", headers=anon_headers).status_code == 403
+        assert "Server Default Prompt" in cfg_path.read_text(encoding="utf-8")
+
+        # Unknown profile header gracefully falls back to anonymous on /api/state,
+        # but returns 404 on PUT/DELETE /api/config
+        stale_headers = {"x-hear-client-id": "device_a", "x-hear-profile": "nonexistent"}
+        s_stale = client.get("/api/state", headers=stale_headers)
+        assert s_stale.status_code == 200
+        assert s_stale.json()["active_profile"] is None
+        assert s_stale.json()["owner_id"] == "anon:device_a"
+        assert (
+            client.put(
+                "/api/config",
+                headers=stale_headers,
+                json=AppConfig(system_prompt="Stale").model_dump(),
+            ).status_code
+            == 404
+        )
+        assert client.delete("/api/config", headers=stale_headers).status_code == 404
+
+        # Overlong profile_id (>48 chars) rejected with 422
+        assert client.post("/api/profiles", json={"profile_id": "a" * 49}).status_code == 422
+
+        # Create profile (case-normalized) and verify listing + duplicate rejection
+        c_resp = client.post("/api/profiles", json={"profile_id": "Elmo_Walk"})
+        assert c_resp.status_code == 201
+        assert c_resp.json()["profile_id"] == "elmo_walk"
+        assert c_resp.json()["has_custom_config"] is False
+        assert client.post("/api/profiles", json={"profile_id": "elmo_walk"}).status_code == 409
+
+        # Two different devices selecting the same profile share one session & custom config
+        phone_headers = {"x-hear-client-id": "pixel9", "x-hear-profile": "Elmo_Walk"}
+        laptop_headers = {"x-hear-client-id": "macbook", "x-hear-profile": "elmo_walk"}
+
+        phone_state = client.get(
+            "/api/state?auto_trigger_enabled=true", headers=phone_headers
+        ).json()
+        laptop_state = client.get("/api/state", headers=laptop_headers).json()
+        assert phone_state["active_profile"] == "elmo_walk"
+        assert phone_state["session_id"] == laptop_state["session_id"]
+        assert phone_state["config_editable"] is True
+        assert phone_state["has_custom_config"] is False
+        assert phone_state["trigger_status"]["auto_trigger_enabled"] is True
+        assert laptop_state["trigger_status"]["auto_trigger_enabled"] is False
+
+        # Save custom config on laptop -> visible on phone, server default YAML untouched
+        put_resp = client.put(
+            "/api/config",
+            headers=laptop_headers,
+            json=AppConfig(system_prompt="Elmo Architecture Prompt").model_dump(),
+        )
+        assert put_resp.status_code == 200
+        assert put_resp.json()["has_custom_config"] is True
+        assert put_resp.json()["trigger_status"]["auto_trigger_enabled"] is False
+        assert "Server Default Prompt" in cfg_path.read_text(encoding="utf-8")
+
+        phone_cfg = client.get("/api/config", headers=phone_headers).json()
+        assert phone_cfg["config"]["system_prompt"] == "Elmo Architecture Prompt"
+        assert phone_cfg["is_editable"] is True
+        assert phone_cfg["has_custom_config"] is True
+
+        # Anonymous guest still gets server default
+        guest_cfg = client.get("/api/config", headers=anon_headers).json()
+        assert guest_cfg["config"]["system_prompt"] == "Server Default Prompt"
+        assert guest_cfg["is_editable"] is False
+
+        # Reset profile config on phone -> preserves phone's cached auto_trigger_enabled=True
+        reset_resp = client.delete("/api/config", headers=phone_headers)
+        assert reset_resp.status_code == 200
+        assert reset_resp.json()["has_custom_config"] is False
+        assert reset_resp.json()["config"]["system_prompt"] == "Server Default Prompt"
+        assert reset_resp.json()["trigger_status"]["auto_trigger_enabled"] is True
+
+        # Resetting walk session also preserves phone's cached auto_trigger_enabled=True
+        new_walk_resp = client.post("/api/session/reset", headers=phone_headers)
+        assert new_walk_resp.status_code == 200
+        assert new_walk_resp.json()["trigger_status"]["auto_trigger_enabled"] is True
+
+
+def test_create_app_isolated_env_ignores_host_auth_token(tmp_path: Path) -> None:
+    cfg_path = tmp_path.resolve() / "isolated_config.yaml"
+    with patch.dict("os.environ", {"HEAR_AUTH_TOKEN": "host-secret"}):
+        test_app = make_test_app(
+            tmp_path.resolve(),
+            config_path=cfg_path,
+            auth_token=None,
+            allow_unauthenticated=True,
+        )
+        with TestClient(test_app) as client:
+            state_resp = client.get("/api/state")
+            assert state_resp.status_code == 200
+            assert not state_resp.json()["has_api_key"]
+
+
+def test_http_events_preserve_session_and_identity_across_middleware(tmp_path: Path) -> None:
     container = build_container(
         data_dir=tmp_path,
         config_path=tmp_path / "config.yaml",
@@ -130,7 +252,7 @@ def test_http_events_preserve_session_id_across_middleware(tmp_path: Path) -> No
         allow_unauthenticated=True,
     )
     test_app = create_app(container=container, configure_logs=False)
-    logged_requests: list[tuple[str, str | None, str | None]] = []
+    logged_requests: list[tuple[str, str | None, str | None, str | None]] = []
     orig_emit = container.events._emit
 
     def _capture_emit(
@@ -138,31 +260,38 @@ def test_http_events_preserve_session_id_across_middleware(tmp_path: Path) -> No
         *,
         level: EventLevel,
         session_id: str | None,
-        client_id: str | None,
+        owner_id: str | None,
+        profile_id: str | None,
+        device_id: str | None,
         payload: dict[str, Any],
-    ) -> tuple[str | None, str | None]:
-        resolved_sid, resolved_cid = orig_emit(
+    ) -> tuple[str | None, str | None, str | None, str | None]:
+        resolved = orig_emit(
             event_type,
             level=level,
             session_id=session_id,
-            client_id=client_id,
+            owner_id=owner_id,
+            profile_id=profile_id,
+            device_id=device_id,
             payload=payload,
         )
         if event_type == BackendEventType.HTTP_REQUEST:
-            logged_requests.append((str(payload.get("path", "")), resolved_sid, resolved_cid))
-        return resolved_sid, resolved_cid
+            logged_requests.append(
+                (str(payload.get("path", "")), resolved[0], resolved[2], resolved[3])
+            )
+        return resolved
 
     with (
         patch.object(container.events, "_emit", side_effect=_capture_emit),
         TestClient(test_app, raise_server_exceptions=False) as client,
     ):
-        headers = {"x-hear-client-id": "elmo"}
+        assert client.post("/api/profiles", json={"profile_id": "elmo"}).status_code == 201
+        headers = {"x-hear-client-id": "pixel9", "x-hear-profile": "elmo"}
         state_resp = client.get("/api/state", headers=headers)
         assert state_resp.status_code == 200
         first_sid = state_resp.json()["session_id"]
 
-        # HTTP_REQUEST for /api/state carries session_id & client_id via ContextVar
-        assert ("/api/state", first_sid, "elmo") in logged_requests
+        # HTTP_REQUEST for /api/state carries session_id, profile_id & device_id via ContextVar
+        assert ("/api/state", first_sid, "elmo", "pixel9") in logged_requests
 
         # HTTP_ERROR for /api/narrate (400: no coords yet) persists with session_id
         err_resp = client.post("/api/narrate", json={}, headers=headers)
@@ -186,12 +315,13 @@ def test_http_events_preserve_session_id_across_middleware(tmp_path: Path) -> No
         assert reset_resp.status_code == 200
         new_sid = reset_resp.json()["session_id"]
         assert new_sid != first_sid
-        assert ("/api/session/reset", new_sid, "elmo") in logged_requests
+        assert ("/api/session/reset", new_sid, "elmo", "pixel9") in logged_requests
 
-        events = container.db.get_recent_events(client_id="elmo", limit=20)
+        events = container.db.get_recent_events(profile_id="elmo", limit=20)
         http_errors = [ev for ev in events if ev["event_type"] == BackendEventType.HTTP_ERROR]
         assert len(http_errors) == 1
         assert http_errors[0]["session_id"] == first_sid
+        assert http_errors[0]["device_id"] == "pixel9"
 
         unhandled = [
             ev for ev in events if ev["event_type"] == BackendEventType.HTTP_UNHANDLED_ERROR
@@ -207,9 +337,14 @@ def test_http_events_preserve_session_id_across_middleware(tmp_path: Path) -> No
 def test_client_events_endpoint_and_pruning(tmp_path: Path) -> None:
     test_app = make_test_app(tmp_path)
     with TestClient(test_app) as client:
+        auth = {"x-hear-token": "test-token"}
+        assert (
+            client.post("/api/profiles", headers=auth, json={"profile_id": "elmo"}).status_code
+            == 201
+        )
         resp = client.post(
             "/api/events",
-            headers={"x-hear-token": "test-token", "x-hear-client-id": "elmo"},
+            headers={**auth, "x-hear-client-id": "phone1", "x-hear-profile": "elmo"},
             json={
                 "events": [
                     {
@@ -229,7 +364,7 @@ def test_client_events_endpoint_and_pruning(tmp_path: Path) -> None:
         assert resp.json()["accepted"] == 2
 
         store = test_app.state.container.db
-        events = store.get_recent_events(client_id="elmo", limit=10)
+        events = store.get_recent_events(profile_id="elmo", device_id="phone1", limit=10)
         assert len(events) == 2
         assert events[0]["source"] == EventSource.FRONTEND
 
@@ -242,30 +377,7 @@ def test_client_events_endpoint_and_pruning(tmp_path: Path) -> None:
         )
         pruned = store.prune_old_events(max_age_days=30)
         assert pruned == 1
-        assert len(store.get_recent_events(client_id="elmo", limit=10)) == 2
-
-
-def test_create_app_isolated_config_and_env(tmp_path: Path) -> None:
-    cfg_path = tmp_path.resolve() / "isolated_config.yaml"
-    with patch.dict("os.environ", {"HEAR_AUTH_TOKEN": "host-secret"}):
-        test_app = make_test_app(
-            tmp_path.resolve(),
-            config_path=cfg_path,
-            auth_token=None,
-            allow_unauthenticated=True,
-        )
-        with TestClient(test_app) as client:
-            state_resp = client.get("/api/state")
-            assert state_resp.status_code == 200
-            assert not state_resp.json()["has_api_key"]
-
-            put_resp = client.put(
-                "/api/config",
-                json=AppConfig(system_prompt="Isolated prompt").model_dump(),
-            )
-            assert put_resp.status_code == 200
-            assert cfg_path.exists()
-            assert "Isolated prompt" in cfg_path.read_text(encoding="utf-8")
+        assert len(store.get_recent_events(profile_id="elmo", device_id="phone1", limit=10)) == 2
 
 
 def test_lifespan_shutdown_closes_db_even_if_geo_close_raises(tmp_path: Path) -> None:

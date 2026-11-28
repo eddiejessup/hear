@@ -22,14 +22,31 @@ from hear.models.session import (
     UserChatMessage,
 )
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 MAX_EVENT_PAYLOAD_BYTES = 8192
 _MAX_FUTURE_TS_SKEW_SECONDS = 300.0
 
+
+class ProfileAlreadyExistsError(ValueError):
+    """Raised when attempting to create a profile that already exists."""
+
+
+class ProfileNotFoundError(LookupError):
+    """Raised when referencing a profile that does not exist."""
+
+
 _SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS profiles (
+    profile_id TEXT PRIMARY KEY,
+    config_json TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS sessions (
     session_id TEXT PRIMARY KEY,
-    client_id TEXT NOT NULL,
+    owner_id TEXT NOT NULL,
+    profile_id TEXT,
     started_at REAL NOT NULL,
     last_active_at REAL NOT NULL,
     is_active INTEGER NOT NULL DEFAULT 1,
@@ -42,14 +59,15 @@ CREATE TABLE IF NOT EXISTS sessions (
     used_axes_json TEXT NOT NULL DEFAULT '{}'
 );
 
-CREATE INDEX IF NOT EXISTS idx_sessions_client_active
-    ON sessions (client_id, is_active, last_active_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sessions_owner_active
+    ON sessions (owner_id, is_active, last_active_at DESC);
 
 CREATE TABLE IF NOT EXISTS messages (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     id TEXT NOT NULL UNIQUE,
     session_id TEXT NOT NULL,
-    client_id TEXT NOT NULL,
+    owner_id TEXT NOT NULL,
+    profile_id TEXT,
     role TEXT NOT NULL,
     type TEXT NOT NULL,
     ts REAL NOT NULL,
@@ -77,11 +95,11 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS idx_messages_session_seq
     ON messages (session_id, seq);
 
-CREATE INDEX IF NOT EXISTS idx_messages_client_ts
-    ON messages (client_id, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_owner_ts
+    ON messages (owner_id, ts DESC);
 
-CREATE INDEX IF NOT EXISTS idx_messages_client_geo
-    ON messages (client_id, lat, lon)
+CREATE INDEX IF NOT EXISTS idx_messages_owner_geo
+    ON messages (owner_id, lat, lon)
     WHERE lat IS NOT NULL AND lon IS NOT NULL;
 
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
@@ -127,20 +145,26 @@ CREATE TABLE IF NOT EXISTS events (
     source TEXT NOT NULL,
     level TEXT NOT NULL,
     session_id TEXT,
-    client_id TEXT,
+    owner_id TEXT,
+    profile_id TEXT,
+    device_id TEXT,
     event_type TEXT NOT NULL,
     payload_json TEXT NOT NULL DEFAULT '{}'
 );
 
 CREATE INDEX IF NOT EXISTS idx_events_ts ON events (ts DESC);
-CREATE INDEX IF NOT EXISTS idx_events_client_ts ON events (client_id, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_events_owner_ts ON events (owner_id, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_events_profile_ts ON events (profile_id, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_events_device_ts ON events (device_id, ts DESC);
 CREATE INDEX IF NOT EXISTS idx_events_session_ts ON events (session_id, ts DESC);
 CREATE INDEX IF NOT EXISTS idx_events_level_ts ON events (level, ts DESC);
 
 CREATE TABLE IF NOT EXISTS location_samples (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id TEXT NOT NULL,
-    client_id TEXT NOT NULL,
+    owner_id TEXT NOT NULL,
+    profile_id TEXT,
+    device_id TEXT,
     ts REAL NOT NULL,
     lat REAL NOT NULL,
     lon REAL NOT NULL,
@@ -152,14 +176,16 @@ CREATE TABLE IF NOT EXISTS location_samples (
 );
 
 CREATE INDEX IF NOT EXISTS idx_loc_session_ts ON location_samples (session_id, ts);
-CREATE INDEX IF NOT EXISTS idx_loc_client_ts ON location_samples (client_id, ts DESC);
-
-CREATE TABLE IF NOT EXISTS config_overrides (
-    key TEXT PRIMARY KEY,
-    value_json TEXT NOT NULL,
-    updated_at REAL NOT NULL
-);
+CREATE INDEX IF NOT EXISTS idx_loc_owner_ts ON location_samples (owner_id, ts DESC);
 """
+
+
+@dataclass(frozen=True)
+class ProfileRecord:
+    profile_id: str
+    has_custom_config: bool
+    created_at: float
+    updated_at: float
 
 
 @dataclass(frozen=True)
@@ -168,7 +194,9 @@ class EventRecord:
     source: EventSource = EventSource.BACKEND
     level: EventLevel = EventLevel.INFO
     session_id: str | None = None
-    client_id: str | None = None
+    owner_id: str | None = None
+    profile_id: str | None = None
+    device_id: str | None = None
     payload: dict[str, Any] = field(default_factory=dict)
     ts: float | None = None
 
@@ -176,7 +204,8 @@ class EventRecord:
 @dataclass(frozen=True)
 class SessionSnapshot:
     session_id: str
-    client_id: str
+    owner_id: str
+    profile_id: str | None
     started_at: float
     last_active_at: float
     last_trigger_location: TriggerLocation | None
@@ -188,7 +217,8 @@ class SessionSnapshot:
 @dataclass
 class PersistedSessionState:
     session_id: str
-    client_id: str
+    owner_id: str
+    profile_id: str | None
     started_at: float
     last_active_at: float
     last_trigger_location: TriggerLocation | None
@@ -333,13 +363,23 @@ def _row_to_trigger_location(row: sqlite3.Row) -> TriggerLocation | None:
     )
 
 
+def _row_to_profile(row: sqlite3.Row) -> ProfileRecord:
+    return ProfileRecord(
+        profile_id=str(row["profile_id"]),
+        has_custom_config=row["config_json"] is not None,
+        created_at=float(row["created_at"]),
+        updated_at=float(row["updated_at"]),
+    )
+
+
 class HearDB:
-    """Thread-safe SQLite store (WAL mode) for sessions, messages, events, and config."""
+    """Thread-safe SQLite store (WAL mode) for profiles, sessions, messages, and events."""
 
     def __init__(self, path: Path) -> None:
         self.path = path
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
+        self._profile_ids_cache: frozenset[str] | None = None
 
     def _connect(self) -> sqlite3.Connection:
         if self._conn is not None:
@@ -358,7 +398,22 @@ class HearDB:
     def _migrate(self, conn: sqlite3.Connection) -> None:
         row = conn.execute("PRAGMA user_version;").fetchone()
         version = int(row[0]) if row else 0
-        if version < SCHEMA_VERSION:
+        if version < 2:
+            if version == 1:
+                # Fresh-slate recreate for incompatible v1 schema
+                conn.executescript(
+                    """
+                    PRAGMA foreign_keys=OFF;
+                    DROP TABLE IF EXISTS config_overrides;
+                    DROP TABLE IF EXISTS location_samples;
+                    DROP TABLE IF EXISTS events;
+                    DROP TABLE IF EXISTS messages_fts;
+                    DROP TABLE IF EXISTS messages;
+                    DROP TABLE IF EXISTS sessions;
+                    DROP TABLE IF EXISTS profiles;
+                    PRAGMA foreign_keys=ON;
+                    """
+                )
             conn.executescript(_SCHEMA_SQL)
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
             conn.commit()
@@ -369,6 +424,7 @@ class HearDB:
 
     def close(self) -> None:
         with self._lock:
+            self._profile_ids_cache = None
             if self._conn is not None:
                 try:
                     self._conn.commit()
@@ -376,6 +432,173 @@ class HearDB:
                     self._conn.close()
                     self._conn = None
 
+    # ------------------------------------------------------------------
+    # Profiles & per-profile configs
+    # ------------------------------------------------------------------
+    def list_profiles(self) -> list[ProfileRecord]:
+        with self._lock:
+            conn = self._connect()
+            rows = conn.execute(
+                """
+                SELECT profile_id, config_json, created_at, updated_at
+                FROM profiles
+                ORDER BY profile_id ASC
+                """
+            ).fetchall()
+            return [_row_to_profile(r) for r in rows]
+
+    def get_profile(self, profile_id: str) -> ProfileRecord | None:
+        with self._lock:
+            conn = self._connect()
+            row = conn.execute(
+                """
+                SELECT profile_id, config_json, created_at, updated_at
+                FROM profiles
+                WHERE profile_id = ?
+                """,
+                (profile_id,),
+            ).fetchone()
+            return _row_to_profile(row) if row is not None else None
+
+    def profile_exists(self, profile_id: str) -> bool:
+        cached = self._profile_ids_cache
+        if cached is not None:
+            return profile_id in cached
+        with self._lock:
+            if self._profile_ids_cache is None:
+                conn = self._connect()
+                rows = conn.execute("SELECT profile_id FROM profiles").fetchall()
+                self._profile_ids_cache = frozenset(str(r["profile_id"]) for r in rows)
+            return profile_id in self._profile_ids_cache
+
+    def create_profile(
+        self,
+        profile_id: str,
+        *,
+        clone_from: str | None = None,
+    ) -> ProfileRecord:
+        now = time.time()
+        with self._lock:
+            conn = self._connect()
+            with conn:
+                existing = conn.execute(
+                    "SELECT 1 FROM profiles WHERE profile_id = ?",
+                    (profile_id,),
+                ).fetchone()
+                if existing is not None:
+                    raise ProfileAlreadyExistsError(f"Profile '{profile_id}' already exists.")
+
+                config_json: str | None = None
+                if clone_from is not None:
+                    src = conn.execute(
+                        "SELECT config_json FROM profiles WHERE profile_id = ?",
+                        (clone_from,),
+                    ).fetchone()
+                    if src is None:
+                        raise ProfileNotFoundError(f"Source profile '{clone_from}' not found.")
+                    config_json = src["config_json"]
+
+                conn.execute(
+                    """
+                    INSERT INTO profiles (profile_id, config_json, created_at, updated_at)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (profile_id, config_json, now, now),
+                )
+            if self._profile_ids_cache is not None:
+                self._profile_ids_cache = self._profile_ids_cache | {profile_id}
+            return ProfileRecord(
+                profile_id=profile_id,
+                has_custom_config=config_json is not None,
+                created_at=now,
+                updated_at=now,
+            )
+
+    def delete_profile(self, profile_id: str) -> bool:
+        now = time.time()
+        with self._lock:
+            conn = self._connect()
+            with conn:
+                cur = conn.execute(
+                    "DELETE FROM profiles WHERE profile_id = ?",
+                    (profile_id,),
+                )
+                deleted = cur.rowcount > 0
+                if deleted:
+                    conn.execute(
+                        """
+                        UPDATE sessions
+                        SET is_active = 0, last_active_at = ?
+                        WHERE owner_id = ? AND is_active = 1
+                        """,
+                        (now, f"profile:{profile_id}"),
+                    )
+            if deleted and self._profile_ids_cache is not None:
+                self._profile_ids_cache = self._profile_ids_cache - {profile_id}
+            return deleted
+
+    def load_profile_config(self, profile_id: str) -> AppConfig | None:
+        with self._lock:
+            conn = self._connect()
+            row = conn.execute(
+                "SELECT config_json FROM profiles WHERE profile_id = ?",
+                (profile_id,),
+            ).fetchone()
+            if row is None or row["config_json"] is None:
+                return None
+            data = _safe_json_loads(row["config_json"], None)
+            if not isinstance(data, dict):
+                return None
+            return AppConfig.model_validate(data)
+
+    def save_profile_config(
+        self,
+        profile_id: str,
+        config: AppConfig,
+        *,
+        updated_at: float | None = None,
+    ) -> float:
+        ts = updated_at if updated_at is not None else time.time()
+        with self._lock:
+            conn = self._connect()
+            with conn:
+                cur = conn.execute(
+                    """
+                    UPDATE profiles
+                    SET config_json = ?, updated_at = ?
+                    WHERE profile_id = ?
+                    """,
+                    (config.model_dump_json(), ts, profile_id),
+                )
+                if cur.rowcount == 0:
+                    raise ProfileNotFoundError(f"Profile '{profile_id}' not found.")
+        return ts
+
+    def reset_profile_config(
+        self,
+        profile_id: str,
+        *,
+        updated_at: float | None = None,
+    ) -> float:
+        ts = updated_at if updated_at is not None else time.time()
+        with self._lock:
+            conn = self._connect()
+            with conn:
+                cur = conn.execute(
+                    """
+                    UPDATE profiles
+                    SET config_json = NULL, updated_at = ?
+                    WHERE profile_id = ?
+                    """,
+                    (ts, profile_id),
+                )
+                if cur.rowcount == 0:
+                    raise ProfileNotFoundError(f"Profile '{profile_id}' not found.")
+        return ts
+
+    # ------------------------------------------------------------------
+    # Sessions & messages
+    # ------------------------------------------------------------------
     @staticmethod
     def _upsert_session_in_tx(
         conn: sqlite3.Connection,
@@ -387,10 +610,10 @@ class HearDB:
         conn.execute(
             """
             INSERT INTO sessions (
-                session_id, client_id, started_at, last_active_at, is_active,
+                session_id, owner_id, profile_id, started_at, last_active_at, is_active,
                 last_trigger_lat, last_trigger_lon, last_trigger_label, last_trigger_ts,
                 last_audio_ended_at, used_lens_ids_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(session_id) DO UPDATE SET
                 last_active_at = excluded.last_active_at,
                 is_active = excluded.is_active,
@@ -403,7 +626,8 @@ class HearDB:
             """,
             (
                 session.session_id,
-                session.client_id,
+                session.owner_id,
+                session.profile_id,
                 session.started_at,
                 session.last_active_at,
                 1 if is_active else 0,
@@ -464,7 +688,8 @@ class HearDB:
                 self._insert_assistant_message_in_tx(
                     conn,
                     session_id=session.session_id,
-                    client_id=session.client_id,
+                    owner_id=session.owner_id,
+                    profile_id=session.profile_id,
                     message=message,
                     prompt_text=prompt_text,
                     llm_latency_ms=llm_latency_ms,
@@ -494,14 +719,15 @@ class HearDB:
                 conn.execute(
                     """
                     INSERT OR REPLACE INTO messages (
-                        id, session_id, client_id, role, type, ts, lat, lon, short_label,
-                        text, prompt_text
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        id, session_id, owner_id, profile_id, role, type, ts, lat, lon,
+                        short_label, text, prompt_text
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         user_message.id,
                         session.session_id,
-                        session.client_id,
+                        session.owner_id,
+                        session.profile_id,
                         user_message.role,
                         user_message.type,
                         user_message.timestamp,
@@ -515,7 +741,8 @@ class HearDB:
                 self._insert_assistant_message_in_tx(
                     conn,
                     session_id=session.session_id,
-                    client_id=session.client_id,
+                    owner_id=session.owner_id,
+                    profile_id=session.profile_id,
                     message=assistant_message,
                     prompt_text=None,
                     llm_latency_ms=llm_latency_ms,
@@ -531,7 +758,8 @@ class HearDB:
         conn: sqlite3.Connection,
         *,
         session_id: str,
-        client_id: str,
+        owner_id: str,
+        profile_id: str | None,
         message: AssistantMessage,
         prompt_text: str | None,
         llm_latency_ms: int | None,
@@ -545,13 +773,13 @@ class HearDB:
         conn.execute(
             """
             INSERT OR REPLACE INTO messages (
-                id, session_id, client_id, role, type, ts,
+                id, session_id, owner_id, profile_id, role, type, ts,
                 lat, lon, short_label,
                 lens_id, lens_name, era, scale, topic_summary, entities_json,
                 reason, model, text, prompt_text, audio_url,
                 sources_json, search_queries_json, llm_latency_ms, tts_latency_ms
             ) VALUES (
-                ?, ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?, ?, ?,
                 ?, ?, ?,
                 ?, ?, ?, ?, ?, ?,
                 ?, ?, ?, ?, ?,
@@ -561,7 +789,8 @@ class HearDB:
             (
                 message.id,
                 session_id,
-                client_id,
+                owner_id,
+                profile_id,
                 message.role,
                 message.type,
                 message.timestamp,
@@ -587,18 +816,18 @@ class HearDB:
         )
 
     def load_latest_active_session(
-        self, client_id: str, *, audio_dir: Path | None = None
+        self, owner_id: str, *, audio_dir: Path | None = None
     ) -> PersistedSessionState | None:
         with self._lock:
             conn = self._connect()
             row = conn.execute(
                 """
                 SELECT * FROM sessions
-                WHERE client_id = ? AND is_active = 1
+                WHERE owner_id = ? AND is_active = 1
                 ORDER BY last_active_at DESC
                 LIMIT 1
                 """,
-                (client_id,),
+                (owner_id,),
             ).fetchone()
             if row is None:
                 return None
@@ -620,7 +849,8 @@ class HearDB:
 
             return PersistedSessionState(
                 session_id=session_id,
-                client_id=client_id,
+                owner_id=owner_id,
+                profile_id=row["profile_id"],
                 started_at=float(row["started_at"]),
                 last_active_at=float(row["last_active_at"]),
                 last_trigger_location=_row_to_trigger_location(row),
@@ -641,7 +871,9 @@ class HearDB:
         self,
         *,
         session_id: str,
-        client_id: str,
+        owner_id: str,
+        profile_id: str | None = None,
+        device_id: str | None = None,
         started_at: float,
         ts: float,
         lat: float,
@@ -657,10 +889,10 @@ class HearDB:
                 conn.execute(
                     """
                     INSERT OR IGNORE INTO sessions (
-                        session_id, client_id, started_at, last_active_at, is_active
-                    ) VALUES (?, ?, ?, ?, 1)
+                        session_id, owner_id, profile_id, started_at, last_active_at, is_active
+                    ) VALUES (?, ?, ?, ?, ?, 1)
                     """,
-                    (session_id, client_id, started_at, ts),
+                    (session_id, owner_id, profile_id, started_at, ts),
                 )
                 conn.execute(
                     "UPDATE sessions SET last_active_at = ? WHERE session_id = ?",
@@ -669,10 +901,23 @@ class HearDB:
                 conn.execute(
                     """
                     INSERT INTO location_samples (
-                        session_id, client_id, ts, lat, lon, accuracy, heading, speed, short_label
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        session_id, owner_id, profile_id, device_id, ts,
+                        lat, lon, accuracy, heading, speed, short_label
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (session_id, client_id, ts, lat, lon, accuracy, heading, speed, short_label),
+                    (
+                        session_id,
+                        owner_id,
+                        profile_id,
+                        device_id,
+                        ts,
+                        lat,
+                        lon,
+                        accuracy,
+                        heading,
+                        speed,
+                        short_label,
+                    ),
                 )
 
     def record_event(
@@ -683,7 +928,9 @@ class HearDB:
         event_type: BackendEventType | str,
         payload: dict[str, Any] | None = None,
         session_id: str | None = None,
-        client_id: str | None = None,
+        owner_id: str | None = None,
+        profile_id: str | None = None,
+        device_id: str | None = None,
         ts: float | None = None,
     ) -> None:
         self.record_events_batch(
@@ -693,7 +940,9 @@ class HearDB:
                     source=source,
                     level=level,
                     session_id=session_id,
-                    client_id=client_id,
+                    owner_id=owner_id,
+                    profile_id=profile_id,
+                    device_id=device_id,
                     event_type=event_type,
                     payload=payload or {},
                 )
@@ -704,13 +953,17 @@ class HearDB:
         if not items:
             return 0
         now = time.time()
-        rows: list[tuple[float, str, str, str | None, str | None, str, str]] = [
+        rows: list[
+            tuple[float, str, str, str | None, str | None, str | None, str | None, str, str]
+        ] = [
             (
                 _normalize_event_ts(item.ts, now),
                 str(item.source),
                 str(item.level),
                 item.session_id or None,
-                item.client_id or None,
+                item.owner_id or None,
+                item.profile_id or None,
+                item.device_id or None,
                 str(item.event_type) or "unknown",
                 _serialize_event_payload(item.payload),
             )
@@ -722,8 +975,9 @@ class HearDB:
                 conn.executemany(
                     """
                     INSERT INTO events (
-                        ts, source, level, session_id, client_id, event_type, payload_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        ts, source, level, session_id, owner_id, profile_id, device_id,
+                        event_type, payload_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     rows,
                 )
@@ -737,50 +991,28 @@ class HearDB:
                 cur = conn.execute("DELETE FROM events WHERE ts < ?", (cutoff,))
                 return cur.rowcount
 
-    def load_config_override(self) -> tuple[AppConfig, float] | None:
-        with self._lock:
-            conn = self._connect()
-            row = conn.execute(
-                "SELECT value_json, updated_at FROM config_overrides WHERE key = 'app_config'"
-            ).fetchone()
-            if row is None:
-                return None
-            data = _safe_json_loads(row["value_json"], None)
-            if not isinstance(data, dict):
-                return None
-            return AppConfig.model_validate(data), float(row["updated_at"])
-
-    def save_config_override(self, config: AppConfig, updated_at: float | None = None) -> float:
-        ts = updated_at if updated_at is not None else time.time()
-        with self._lock:
-            conn = self._connect()
-            with conn:
-                conn.execute(
-                    """
-                    INSERT INTO config_overrides (key, value_json, updated_at)
-                    VALUES ('app_config', ?, ?)
-                    ON CONFLICT(key) DO UPDATE SET
-                        value_json = excluded.value_json,
-                        updated_at = excluded.updated_at
-                    """,
-                    (config.model_dump_json(), ts),
-                )
-        return ts
-
     def search_messages(
-        self, query: str, *, client_id: str | None = None, limit: int = 20
+        self,
+        query: str,
+        *,
+        owner_id: str | None = None,
+        profile_id: str | None = None,
+        limit: int = 20,
     ) -> list[dict[str, Any]]:
         clauses = ["messages_fts MATCH ?"]
         params: list[Any] = [query]
-        if client_id:
-            clauses.append("m.client_id = ?")
-            params.append(client_id)
+        if owner_id:
+            clauses.append("m.owner_id = ?")
+            params.append(owner_id)
+        if profile_id:
+            clauses.append("m.profile_id = ?")
+            params.append(profile_id)
         params.append(limit)
         with self._lock:
             conn = self._connect()
             rows = conn.execute(
                 f"""
-                SELECT m.id, m.session_id, m.client_id, m.role, m.type, m.ts,
+                SELECT m.id, m.session_id, m.owner_id, m.profile_id, m.role, m.type, m.ts,
                        m.short_label, m.lens_name, m.text
                 FROM messages_fts f
                 JOIN messages m ON m.seq = f.rowid
@@ -795,15 +1027,23 @@ class HearDB:
     def get_recent_events(
         self,
         *,
-        client_id: str | None = None,
+        owner_id: str | None = None,
+        profile_id: str | None = None,
+        device_id: str | None = None,
         session_id: str | None = None,
         limit: int = 100,
     ) -> list[dict[str, Any]]:
         clauses: list[str] = []
         params: list[Any] = []
-        if client_id:
-            clauses.append("client_id = ?")
-            params.append(client_id)
+        if owner_id:
+            clauses.append("owner_id = ?")
+            params.append(owner_id)
+        if profile_id:
+            clauses.append("profile_id = ?")
+            params.append(profile_id)
+        if device_id:
+            clauses.append("device_id = ?")
+            params.append(device_id)
         if session_id:
             clauses.append("session_id = ?")
             params.append(session_id)

@@ -1,11 +1,8 @@
 from __future__ import annotations
 
 import logging
-import os
 import sqlite3
-import tempfile
 import threading
-import time
 from pathlib import Path
 
 import yaml
@@ -18,7 +15,7 @@ logger = logging.getLogger(__name__)
 
 
 class ConfigManager:
-    """Loads/hot-reloads config.yaml and optionally persists UI overrides in SQLite."""
+    """Read-only hot-reloading loader for config.yaml defaults with SQLite profile overrides."""
 
     def __init__(self, path: Path, store: HearDB | None = None) -> None:
         self.path = path
@@ -26,7 +23,6 @@ class ConfigManager:
         self._lock = threading.RLock()
         self._cache: AppConfig | None = None
         self._mtime: float = 0.0
-        self._db_loaded: bool = False
 
     def _safe_mtime(self) -> float:
         try:
@@ -43,25 +39,10 @@ class ConfigManager:
             cfg = AppConfig.model_validate(loaded) if isinstance(loaded, dict) else AppConfig()
         return cfg, mtime
 
-    def get(self) -> AppConfig:
+    def get_default(self) -> AppConfig:
+        """Return the deploy-time server default configuration from config.yaml."""
         with self._lock:
             file_mtime = self._safe_mtime()
-
-            # On first read, prefer a persisted SQLite override if it is newer than config.yaml
-            # (so UI saves survive Cloud Run restarts, while local config.yaml edits still win).
-            if not self._db_loaded and self._store is not None:
-                self._db_loaded = True
-                try:
-                    override = self._store.load_config_override()
-                    if override is not None:
-                        override_cfg, updated_at = override
-                        if updated_at >= file_mtime:
-                            self._cache = override_cfg
-                            self._mtime = file_mtime
-                            return self._cache
-                except (ValidationError, OSError, sqlite3.Error) as exc:
-                    logger.warning("Failed to load config override from SQLite: %s", exc)
-
             if file_mtime == 0.0 and not self.path.exists():
                 if self._cache is None:
                     self._cache = AppConfig()
@@ -71,46 +52,41 @@ class ConfigManager:
                 if file_mtime != self._mtime or self._cache is None:
                     self._cache, self._mtime = self._load_file_config()
             except (OSError, yaml.YAMLError, ValidationError) as exc:
-                logger.warning("Failed to reload config.yaml, keeping previous config: %s", exc)
+                logger.warning("Failed to reload config.yaml, keeping previous default: %s", exc)
                 if self._cache is None:
                     self._cache = AppConfig()
             return self._cache
 
-    def save(self, new_config: AppConfig) -> AppConfig:
-        with self._lock:
-            now = time.time()
+    def get_with_meta(self, profile_id: str | None = None) -> tuple[AppConfig, bool]:
+        """Return (effective_config, has_custom_config) for an optional profile."""
+        if profile_id and self._store is not None:
             try:
-                self.path.parent.mkdir(parents=True, exist_ok=True)
-                fd, tmp_name = tempfile.mkstemp(
-                    dir=self.path.parent, prefix=".config_", suffix=".yaml.tmp", text=True
+                custom = self._store.load_profile_config(profile_id)
+                if custom is not None:
+                    return custom, True
+            except (ValidationError, OSError, sqlite3.Error) as exc:
+                logger.warning(
+                    "Failed to load custom config for profile '%s', falling back to default: %s",
+                    profile_id,
+                    exc,
                 )
-                tmp_path = Path(tmp_name)
-                try:
-                    with os.fdopen(fd, "w", encoding="utf-8") as f:
-                        yaml.safe_dump(
-                            new_config.model_dump(),
-                            f,
-                            sort_keys=False,
-                            allow_unicode=True,
-                            width=100,
-                        )
-                    os.replace(tmp_path, self.path)
-                except BaseException:
-                    tmp_path.unlink(missing_ok=True)
-                    raise
-                self._mtime = self._safe_mtime()
-            except OSError as exc:
-                if self._store is None:
-                    raise
-                self._mtime = self._safe_mtime()
-                logger.warning("Failed to write config.yaml (continuing with SQLite save): %s", exc)
+        return self.get_default(), False
 
-            if self._store is not None:
-                # Ensure DB timestamp is >= file mtime so restart favors the saved config
-                self._store.save_config_override(
-                    new_config, updated_at=max(now, self._mtime + 0.001)
-                )
-                self._db_loaded = True
+    def get(self, profile_id: str | None = None) -> AppConfig:
+        """Return the effective AppConfig for a profile (or server default if None)."""
+        cfg, _ = self.get_with_meta(profile_id)
+        return cfg
 
-            self._cache = new_config
-            return self._cache
+    def save_for_profile(self, profile_id: str, new_config: AppConfig) -> AppConfig:
+        """Persist a custom AppConfig snapshot for an explicit profile in SQLite."""
+        if self._store is None:
+            raise RuntimeError("ConfigManager requires a HearDB store to save profile configs.")
+        self._store.save_profile_config(profile_id, new_config)
+        return new_config
+
+    def reset_for_profile(self, profile_id: str) -> AppConfig:
+        """Clear a profile's custom config so it inherits the server default again."""
+        if self._store is None:
+            raise RuntimeError("ConfigManager requires a HearDB store to reset profile configs.")
+        self._store.reset_profile_config(profile_id)
+        return self.get_default()

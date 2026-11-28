@@ -19,7 +19,13 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from hear.auth import AuthSettings, EnvReader, verify_token
 from hear.config import ConfigManager
-from hear.db import EventRecord, HearDB
+from hear.db import (
+    EventRecord,
+    HearDB,
+    ProfileAlreadyExistsError,
+    ProfileNotFoundError,
+    ProfileRecord,
+)
 from hear.debug import RuntimeDebugProvider
 from hear.gemini import GeminiClient
 from hear.geo import GeoService
@@ -34,10 +40,14 @@ from hear.models.api import (
     ChatResponse,
     ClientEventsRequest,
     ClientEventsResponse,
+    ConfigResponse,
+    CreateProfileRequest,
     NarrateRequest,
     NarrateResponse,
     PingRequest,
     PingResponse,
+    ProfilesResponse,
+    ProfileSummary,
     ResetSessionResponse,
     StateResponse,
     UpdateConfigResponse,
@@ -46,9 +56,24 @@ from hear.models.config import AppConfig
 from hear.models.events import BackendEventType, EventLevel, EventSource
 from hear.models.session import CurrentLocation
 from hear.paths import PROJECT_ROOT, AppPaths
-from hear.session import SessionBusyError, SessionManager, WalkSession, sanitize_client_id
+from hear.session import (
+    SessionBusyError,
+    SessionManager,
+    WalkSession,
+    make_owner_id,
+    sanitize_device_id,
+    sanitize_profile_id,
+)
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class RequestIdentity:
+    device_id: str
+    profile_id: str | None
+    requested_profile_id: str | None
+    owner_id: str
 
 
 @dataclass
@@ -126,12 +151,42 @@ def build_container(
     )
 
 
-def _extract_client_id(conn: HTTPConnection) -> str:
+def _extract_device_id(conn: HTTPConnection) -> str:
     raw_id = conn.headers.get("x-hear-client-id")
     if not raw_id:
         cookie_id = conn.cookies.get("hear_client_id")
         raw_id = unquote(cookie_id) if cookie_id else None
-    return sanitize_client_id(raw_id)
+    return sanitize_device_id(raw_id)
+
+
+def _extract_requested_profile_id(conn: HTTPConnection) -> str | None:
+    raw_profile = conn.headers.get("x-hear-profile")
+    if not raw_profile:
+        cookie_profile = conn.cookies.get("hear_profile")
+        raw_profile = unquote(cookie_profile) if cookie_profile else None
+    return sanitize_profile_id(raw_profile)
+
+
+def _resolve_identity(conn: HTTPConnection, db: HearDB) -> RequestIdentity:
+    device_id = _extract_device_id(conn)
+    requested = _extract_requested_profile_id(conn)
+    active_profile = requested if (requested is not None and db.profile_exists(requested)) else None
+    owner_id = make_owner_id(profile_id=active_profile, device_id=device_id)
+    return RequestIdentity(
+        device_id=device_id,
+        profile_id=active_profile,
+        requested_profile_id=requested,
+        owner_id=owner_id,
+    )
+
+
+def _to_profile_summary(rec: ProfileRecord) -> ProfileSummary:
+    return ProfileSummary(
+        profile_id=rec.profile_id,
+        has_custom_config=rec.has_custom_config,
+        created_at=rec.created_at,
+        updated_at=rec.updated_at,
+    )
 
 
 @asynccontextmanager
@@ -192,9 +247,10 @@ class _AuthMiddleware:
 class _RequestLoggingMiddleware:
     """Pure ASGI request logger that shares ContextVar state with downstream handlers."""
 
-    def __init__(self, app: ASGIApp, events: EventLogger) -> None:
+    def __init__(self, app: ASGIApp, events: EventLogger, db: HearDB) -> None:
         self.app = app
         self.events = events
+        self.db = db
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -206,7 +262,9 @@ class _RequestLoggingMiddleware:
         path = conn.url.path
         method = str(scope.get("method", ""))
         is_api = path.startswith("/api/")
-        client_id = _extract_client_id(conn) if is_api else None
+        identity = await asyncio.to_thread(_resolve_identity, conn, self.db) if is_api else None
+        if identity is not None:
+            scope.setdefault("state", {})["identity"] = identity
         status_code: int | None = None
 
         async def send_wrapper(message: Message) -> None:
@@ -215,7 +273,11 @@ class _RequestLoggingMiddleware:
                 status_code = int(message["status"])
             await send(message)
 
-        with bind_event_context(client_id=client_id):
+        with bind_event_context(
+            owner_id=identity.owner_id if identity else None,
+            profile_id=identity.profile_id if identity else None,
+            device_id=identity.device_id if identity else None,
+        ):
             try:
                 await self.app(scope, receive, send_wrapper)
             except Exception as exc:
@@ -284,7 +346,7 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
         await asyncio.to_thread(c.db.init)
-        await asyncio.to_thread(c.config_manager.get)
+        await asyncio.to_thread(c.config_manager.get_default)
         pruned = await asyncio.to_thread(c.db.prune_old_events, 30)
         await c.events.log_async(
             BackendEventType.SERVER_STARTED,
@@ -312,13 +374,24 @@ def create_app(
     app.state.container = c
     app.mount("/static", StaticFiles(directory=c.paths.static_dir), name="static")
 
-    def _get_session(request: Request) -> WalkSession:
-        session = c.session_manager.get(_extract_client_id(request))
+    async def _get_identity(request: Request) -> RequestIdentity:
+        cached = getattr(request.state, "identity", None)
+        if isinstance(cached, RequestIdentity):
+            return cached
+        identity = await asyncio.to_thread(_resolve_identity, request, c.db)
+        request.state.identity = identity
+        return identity
+
+    async def _get_session_and_identity(request: Request) -> tuple[WalkSession, RequestIdentity]:
+        identity = await _get_identity(request)
+        session = await c.session_manager.get_async(
+            identity.owner_id, profile_id=identity.profile_id
+        )
         set_event_session_id(session.session_id)
-        return session
+        return session, identity
 
     app.add_middleware(_AuthMiddleware, auth=c.auth)
-    app.add_middleware(_RequestLoggingMiddleware, events=c.events)
+    app.add_middleware(_RequestLoggingMiddleware, events=c.events, db=c.db)
 
     @app.get("/", response_model=None)
     async def index() -> Response:
@@ -327,26 +400,73 @@ def create_app(
             return HTMLResponse("<h1>static/index.html not found</h1>", status_code=404)
         return FileResponse(index_file, media_type="text/html")
 
+    @app.get("/api/profiles")
+    async def list_profiles() -> ProfilesResponse:
+        records = await asyncio.to_thread(c.db.list_profiles)
+        return ProfilesResponse(profiles=[_to_profile_summary(r) for r in records])
+
+    @app.post("/api/profiles", status_code=201)
+    async def create_profile(req: CreateProfileRequest) -> ProfileSummary:
+        clean_id = sanitize_profile_id(req.profile_id)
+        if clean_id is None:
+            raise HTTPException(
+                status_code=400,
+                detail="Profile name must contain at least one letter, number, '-' or '_'.",
+            )
+        clean_clone: str | None = None
+        if req.clone_from is not None:
+            clean_clone = sanitize_profile_id(req.clone_from)
+            if clean_clone is None:
+                raise HTTPException(status_code=400, detail="Invalid clone_from profile name.")
+
+        try:
+            rec = await asyncio.to_thread(c.db.create_profile, clean_id, clone_from=clean_clone)
+        except ProfileAlreadyExistsError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ProfileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        await c.events.log_async(
+            BackendEventType.PROFILE_CREATED,
+            profile_id=rec.profile_id,
+            clone_from=clean_clone,
+        )
+        return _to_profile_summary(rec)
+
     @app.get("/api/state")
-    async def get_state(request: Request) -> StateResponse:
-        session = _get_session(request)
-        cfg = c.config_manager.get()
+    async def get_state(request: Request, auto_trigger_enabled: bool = False) -> StateResponse:
+        session, identity = await _get_session_and_identity(request)
+        session.set_device_auto_trigger(identity.device_id, auto_trigger_enabled)
+        cfg, has_custom = await asyncio.to_thread(
+            c.config_manager.get_with_meta, identity.profile_id
+        )
+        profiles = await asyncio.to_thread(c.db.list_profiles)
         return StateResponse(
             session_id=session.session_id,
+            active_profile=identity.profile_id,
+            device_id=identity.device_id,
+            owner_id=identity.owner_id,
             has_api_key=c.gemini.has_api_key(),
             current_location=session.current_location,
             last_trigger_location=session.last_trigger_location,
             messages=session.ui_messages,
             used_lens_ids=session.used_lens_ids,
-            trigger_status=session.compute_trigger_status(cfg),
+            trigger_status=session.compute_trigger_status(
+                cfg,
+                auto_trigger_enabled=auto_trigger_enabled,
+                device_id=identity.device_id,
+            ),
             config=cfg,
+            config_editable=identity.profile_id is not None,
+            has_custom_config=has_custom,
+            profiles=[_to_profile_summary(r) for r in profiles],
             debug_info=c.debug.get_info(),
         )
 
     @app.post("/api/ping")
     async def ping_location(req: PingRequest, request: Request) -> PingResponse:
-        session = _get_session(request)
-        cfg = c.config_manager.get()
+        session, identity = await _get_session_and_identity(request)
+        cfg = await asyncio.to_thread(c.config_manager.get, identity.profile_id)
 
         audio_ended_updated = session.update_audio_state(
             lat=req.lat,
@@ -354,6 +474,8 @@ def create_app(
             is_playing_audio=req.is_playing_audio,
             is_paused_audio=req.is_paused_audio,
             audio_just_ended=req.audio_just_ended,
+            auto_trigger_enabled=req.auto_trigger_enabled,
+            device_id=identity.device_id,
         )
         if audio_ended_updated:
             await session.persist_last_audio_ended_at()
@@ -369,10 +491,14 @@ def create_app(
             full_address=geo.full_address,
             timestamp=time.time(),
         )
-        session.current_location = cur_loc
-        await session.record_location_sample_if_needed(cur_loc)
+        session.update_device_location(cur_loc, device_id=identity.device_id)
+        await session.record_location_sample_if_needed(cur_loc, device_id=identity.device_id)
 
-        status = session.compute_trigger_status(cfg)
+        status = session.compute_trigger_status(
+            cfg,
+            auto_trigger_enabled=req.auto_trigger_enabled,
+            device_id=identity.device_id,
+        )
         if req.audio_just_ended:
             await c.events.log_async(
                 BackendEventType.AUDIO_ENDED_PING,
@@ -394,10 +520,12 @@ def create_app(
 
     @app.post("/api/narrate")
     async def trigger_narration(req: NarrateRequest, request: Request) -> NarrateResponse:
-        session = _get_session(request)
+        session, identity = await _get_session_and_identity(request)
         async with _acquire_generation_turn(session):
-            cfg = c.config_manager.get()
-            lat, lon, heading = session.resolve_coords(req.lat, req.lon, req.heading)
+            cfg = await asyncio.to_thread(c.config_manager.get, identity.profile_id)
+            lat, lon, heading = session.resolve_coords(
+                req.lat, req.lon, req.heading, device_id=identity.device_id
+            )
 
             if lat is None or lon is None:
                 raise HTTPException(status_code=400, detail="No GPS coordinates available yet.")
@@ -412,10 +540,11 @@ def create_app(
                 requested_lens_id=req.lens_id,
                 custom_focus=req.custom_focus,
                 reason=req.reason,
+                device_id=identity.device_id,
             )
             return NarrateResponse(
                 message=msg_record,
-                trigger_status=session.compute_trigger_status(cfg),
+                trigger_status=session.compute_trigger_status(cfg, device_id=identity.device_id),
             )
 
     @app.post("/api/chat")
@@ -424,10 +553,10 @@ def create_app(
         if not cleaned_message:
             raise HTTPException(status_code=400, detail="Empty message.")
 
-        session = _get_session(request)
+        session, identity = await _get_session_and_identity(request)
         async with _acquire_generation_turn(session):
-            cfg = c.config_manager.get()
-            lat, lon, _ = session.resolve_coords(req.lat, req.lon)
+            cfg = await asyncio.to_thread(c.config_manager.get, identity.profile_id)
+            lat, lon, _ = session.resolve_coords(req.lat, req.lon, device_id=identity.device_id)
 
             short_label: str | None = None
             if lat is not None and lon is not None:
@@ -440,18 +569,19 @@ def create_app(
                 lat=lat,
                 lon=lon,
                 short_label=short_label,
+                device_id=identity.device_id,
             )
             return ChatResponse(
                 user_message=user_msg_ui,
                 assistant_message=assistant_msg_ui,
-                trigger_status=session.compute_trigger_status(cfg),
+                trigger_status=session.compute_trigger_status(cfg, device_id=identity.device_id),
             )
 
     @app.post("/api/events")
     async def ingest_client_events(
         req: ClientEventsRequest, request: Request
     ) -> ClientEventsResponse:
-        session = _get_session(request)
+        session, identity = await _get_session_and_identity(request)
         if not req.events:
             return ClientEventsResponse(accepted=0)
 
@@ -461,7 +591,9 @@ def create_app(
                 source=EventSource.FRONTEND,
                 level=ev.level,
                 session_id=ev.session_id or session.session_id,
-                client_id=session.client_id,
+                owner_id=identity.owner_id,
+                profile_id=identity.profile_id,
+                device_id=identity.device_id,
                 event_type=ev.event_type,
                 payload=ev.payload,
             )
@@ -483,38 +615,97 @@ def create_app(
         )
 
     @app.get("/api/config")
-    async def get_config() -> AppConfig:
-        return c.config_manager.get()
+    async def get_config(request: Request) -> ConfigResponse:
+        identity = await _get_identity(request)
+        cfg, has_custom = await asyncio.to_thread(
+            c.config_manager.get_with_meta, identity.profile_id
+        )
+        return ConfigResponse(
+            config=cfg,
+            active_profile=identity.profile_id,
+            is_editable=identity.profile_id is not None,
+            has_custom_config=has_custom,
+        )
 
     @app.put("/api/config")
     async def update_config(new_config: AppConfig, request: Request) -> UpdateConfigResponse:
-        session = _get_session(request)
-        saved = await asyncio.to_thread(c.config_manager.save, new_config)
+        session, identity = await _get_session_and_identity(request)
+        if identity.profile_id is None:
+            if identity.requested_profile_id is not None:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Profile '{identity.requested_profile_id}' not found.",
+                )
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "Select or create a profile to customize configuration. "
+                    "Server defaults are read-only."
+                ),
+            )
+        try:
+            saved = await asyncio.to_thread(
+                c.config_manager.save_for_profile, identity.profile_id, new_config
+            )
+        except ProfileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
         await c.events.log_async(
             BackendEventType.CONFIG_UPDATED,
             model=saved.gemini.model,
-            auto_trigger_enabled=saved.triggers.auto_trigger_enabled,
             lens_count=len(saved.lenses),
         )
         return UpdateConfigResponse(
             config=saved,
-            trigger_status=session.compute_trigger_status(saved),
+            active_profile=identity.profile_id,
+            has_custom_config=True,
+            trigger_status=session.compute_trigger_status(saved, device_id=identity.device_id),
+        )
+
+    @app.delete("/api/config")
+    async def reset_config(request: Request) -> UpdateConfigResponse:
+        session, identity = await _get_session_and_identity(request)
+        if identity.profile_id is None:
+            if identity.requested_profile_id is not None:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Profile '{identity.requested_profile_id}' not found.",
+                )
+            raise HTTPException(
+                status_code=403,
+                detail="Select a profile to reset its configuration.",
+            )
+        try:
+            default_cfg = await asyncio.to_thread(
+                c.config_manager.reset_for_profile, identity.profile_id
+            )
+        except ProfileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        await c.events.log_async(BackendEventType.CONFIG_RESET)
+        return UpdateConfigResponse(
+            config=default_cfg,
+            active_profile=identity.profile_id,
+            has_custom_config=False,
+            trigger_status=session.compute_trigger_status(
+                default_cfg, device_id=identity.device_id
+            ),
         )
 
     @app.post("/api/session/reset")
     async def reset_session(request: Request) -> ResetSessionResponse:
-        session = _get_session(request)
+        session, identity = await _get_session_and_identity(request)
         async with session.lock:
             previous_id = await session.reset_async()
             set_event_session_id(session.session_id)
-            cfg = c.config_manager.get()
+            cfg = await asyncio.to_thread(c.config_manager.get, identity.profile_id)
             await c.events.log_async(
                 BackendEventType.SESSION_RESET,
                 previous_session_id=previous_id,
             )
             return ResetSessionResponse(
                 session_id=session.session_id,
-                trigger_status=session.compute_trigger_status(cfg),
+                trigger_status=session.compute_trigger_status(cfg, device_id=identity.device_id),
             )
 
     return app

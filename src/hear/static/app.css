@@ -501,6 +501,93 @@ footer {
   gap: 6px;
 }
 
+.profile-badge {
+  font-size: 0.74rem;
+  font-weight: 600;
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.profile-section {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.inline-action-row {
+  display: flex;
+  gap: 8px;
+  align-items: stretch;
+}
+.inline-action-row input {
+  flex: 1;
+  min-width: 0;
+}
+
+.inline-error {
+  font-size: 0.78rem;
+  color: #fca5a5;
+  display: none;
+}
+.inline-error.visible {
+  display: block;
+}
+
+.config-notice {
+  font-size: 0.8rem;
+  line-height: 1.45;
+  color: var(--muted);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 8px 10px;
+}
+.config-notice.readonly {
+  border-color: rgba(245, 158, 11, 0.45);
+  color: #fcd34d;
+  background: rgba(245, 158, 11, 0.08);
+}
+.config-notice.custom {
+  border-color: rgba(59, 130, 246, 0.45);
+  color: #93c5fd;
+  background: rgba(59, 130, 246, 0.09);
+}
+
+.config-fieldset {
+  border: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+.config-fieldset:disabled {
+  opacity: 0.6;
+}
+.config-fieldset:disabled button {
+  cursor: not-allowed;
+}
+
+.config-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.config-actions.hidden {
+  display: none;
+}
+#resetConfigBtn.hidden {
+  display: none;
+}
+
 /* Pocket Dim Screen Overlay (OLED Black) */
 #pocketOverlay {
   position: fixed;

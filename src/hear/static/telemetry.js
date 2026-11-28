@@ -1,4 +1,4 @@
-import { getAuthToken, getClientId, syncTokenCookie } from "./api.js";
+import { getActiveProfile, getAuthToken, getClientId, syncTokenCookie } from "./api.js";
 import { GpsState, getEffectiveGpsStatus, subscribeState } from "./state.js";
 
 export const TelemetryLevel = Object.freeze({
@@ -54,6 +54,7 @@ export function createTelemetryClient({
     : null,
   getToken = getAuthToken,
   getClient = getClientId,
+  getProfile = getActiveProfile,
 } = {}) {
   const buffer = [];
   let flushInFlight = false;
@@ -72,6 +73,8 @@ export function createTelemetryClient({
       "Content-Type": "application/json",
       "x-hear-client-id": getClient(),
     };
+    const profile = getProfile();
+    if (profile) headers["x-hear-profile"] = profile;
     if (token) headers["x-hear-token"] = token;
     return headers;
   }
@@ -101,8 +104,9 @@ export function createTelemetryClient({
     if (useBeacon) {
       const batch = buffer.splice(0, MAX_BUFFER_SIZE);
       const body = JSON.stringify({ events: batch });
-      // Ensure cookies are fresh so sendBeacon carries auth + client_id
+      // Ensure cookies are fresh so sendBeacon carries auth + device_id + profile
       getClient();
+      getProfile();
       const token = getToken();
       if (token && typeof document !== "undefined") syncTokenCookie(token);
 

@@ -9,18 +9,34 @@ from fastapi import HTTPException
 from hear.models.config import AppConfig, GeminiConfig
 from hear.models.gemini import GeminiTextResult
 from hear.models.session import CurrentLocation, TriggerLocation
-from hear.session import SessionManager, WalkSession, sanitize_client_id
+from hear.session import (
+    SessionManager,
+    WalkSession,
+    make_owner_id,
+    owner_display_tag,
+    sanitize_device_id,
+    sanitize_profile_id,
+)
 from hear.testing import FakeGeminiClient, make_geo
 
 
-def test_sanitize_client_id() -> None:
-    assert sanitize_client_id(None) == "default"
-    assert sanitize_client_id("  ../bad/id!@# ") == "badid"
-    assert sanitize_client_id("pixel_9_pro-1") == "pixel_9_pro-1"
+def test_identity_sanitization() -> None:
+    assert sanitize_device_id(None) == "default"
+    assert sanitize_device_id("  ../Bad/Id!@# ") == "badid"
+    assert sanitize_device_id("Pixel_9_Pro-1") == "pixel_9_pro-1"
+
+    assert sanitize_profile_id(None) is None
+    assert sanitize_profile_id("   !@# ") is None
+    assert sanitize_profile_id("  Elmo_Arch-1 ") == "elmo_arch-1"
+
+    assert make_owner_id(profile_id="Elmo", device_id="dev1") == "profile:elmo"
+    assert make_owner_id(profile_id=None, device_id="Dev1") == "anon:dev1"
+    assert owner_display_tag("profile:elmo") == "elmo"
+    assert owner_display_tag("anon:dev1") == "dev1"
 
 
 def test_sample_lens_without_replacement_and_reset(walk_config: AppConfig) -> None:
-    session = WalkSession("test")
+    session = WalkSession("anon:test")
     first = session.sample_lens(walk_config)
     second = session.sample_lens(walk_config)
     assert first.id != second.id
@@ -30,6 +46,10 @@ def test_sample_lens_without_replacement_and_reset(walk_config: AppConfig) -> No
     third = session.sample_lens(walk_config)
     assert third.id in {"econ", "pol"}
     assert len(session.used_lens_ids) == 1
+
+    # Disabled lens requested explicitly is ignored and falls back to enabled pool
+    chosen = session.sample_lens(walk_config, requested_lens_id="off")
+    assert chosen.id in {"econ", "pol"}
 
 
 def test_failed_gemini_turn_does_not_mutate_used_lens_ids(walk_config: AppConfig) -> None:
@@ -42,7 +62,7 @@ def test_failed_gemini_turn_does_not_mutate_used_lens_ids(walk_config: AppConfig
             GeminiTextResult(text="Recovered narration.", search_queries=[], sources=[]),
         ]
     )
-    session = WalkSession("test_fail_lens", gemini=fake_gemini)
+    session = WalkSession("anon:test_fail_lens", gemini=fake_gemini)
 
     # Failed turn on fresh session leaves used_lens_ids untouched
     with pytest.raises(HTTPException):
@@ -62,12 +82,12 @@ def test_failed_gemini_turn_does_not_mutate_used_lens_ids(walk_config: AppConfig
 
 
 def test_trigger_heuristics(walk_config: AppConfig) -> None:
-    session = WalkSession("test")
+    session = WalkSession("anon:test")
     # No location yet -> should not trigger
-    status = session.compute_trigger_status(walk_config)
+    status = session.compute_trigger_status(walk_config, auto_trigger_enabled=True)
     assert not status.should_trigger
 
-    # First GPS lock -> initial_location trigger
+    # First GPS lock -> initial_location trigger when auto is enabled, not when disabled
     now = time.time()
     session.current_location = CurrentLocation(
         lat=51.5142,
@@ -76,7 +96,10 @@ def test_trigger_heuristics(walk_config: AppConfig) -> None:
         full_address="Start",
         timestamp=now,
     )
-    status = session.compute_trigger_status(walk_config)
+    assert not session.compute_trigger_status(
+        walk_config, auto_trigger_enabled=False
+    ).should_trigger
+    status = session.compute_trigger_status(walk_config, auto_trigger_enabled=True)
     assert status.should_trigger
     assert status.trigger_reason == "initial_location"
 
@@ -93,21 +116,21 @@ def test_trigger_heuristics(walk_config: AppConfig) -> None:
         full_address="Moved",
         timestamp=now + 10,
     )
-    status_cooldown = session.compute_trigger_status(walk_config)
+    status_cooldown = session.compute_trigger_status(walk_config, auto_trigger_enabled=True)
     assert not status_cooldown.should_trigger
     assert status_cooldown.cooldown_remaining_s > 0
 
     # Once cooldown expires (100s ago) and moved >= 120m -> distance trigger
     session.last_audio_ended_at = now - 100.0
     session.last_trigger_time = now - 110.0
-    status_ready = session.compute_trigger_status(walk_config)
+    status_ready = session.compute_trigger_status(walk_config, auto_trigger_enabled=True)
     assert status_ready.should_trigger
     assert status_ready.trigger_reason is not None
     assert status_ready.trigger_reason.startswith("distance")
 
 
 def test_initial_location_respects_grace_window_after_opening_chat(walk_config: AppConfig) -> None:
-    session = WalkSession("test_chat_first")
+    session = WalkSession("anon:test_chat_first")
     now = time.time()
     session.current_location = CurrentLocation(
         lat=51.5142,
@@ -119,7 +142,7 @@ def test_initial_location_respects_grace_window_after_opening_chat(walk_config: 
     # Simulate an opening chat turn before any narration (last_trigger_location is None)
     session.last_trigger_time = now
     session.last_audio_ended_at = now
-    status = session.compute_trigger_status(walk_config)
+    status = session.compute_trigger_status(walk_config, auto_trigger_enabled=True)
     assert not status.should_trigger
     # Uses short 15s grace window instead of full 90s min_cooldown_seconds
     assert 0 < status.cooldown_remaining_s <= 15.0
@@ -127,13 +150,13 @@ def test_initial_location_respects_grace_window_after_opening_chat(walk_config: 
     # After 16s (well before 90s), initial_location is allowed to fire
     session.last_trigger_time = now - 16.0
     session.last_audio_ended_at = now - 16.0
-    status_after_grace = session.compute_trigger_status(walk_config)
+    status_after_grace = session.compute_trigger_status(walk_config, auto_trigger_enabled=True)
     assert status_after_grace.should_trigger
     assert status_after_grace.trigger_reason == "initial_location"
 
 
-def test_pause_hold_and_time_distance_expiry(walk_config: AppConfig) -> None:
-    session = WalkSession("test_pause_hold")
+def test_pause_hold_and_per_device_playback_isolation(walk_config: AppConfig) -> None:
+    session = WalkSession("profile:elmo")
     now = time.time()
     start_lat, start_lon = 51.5142, -0.0885
     moved_lat, moved_lon = 51.5160, -0.0885  # ~200m north
@@ -151,50 +174,124 @@ def test_pause_hold_and_time_distance_expiry(walk_config: AppConfig) -> None:
         timestamp=now,
     )
 
-    # User pauses mid-clip at start_lat, start_lon
+    # Phone starts playing audio; idle laptop pinging is_playing_audio=False must not end it
+    session.update_audio_state(
+        lat=start_lat,
+        lon=start_lon,
+        is_playing_audio=True,
+        device_id="phone",
+        now=now - 70.0,
+    )
+    laptop_ended = session.update_audio_state(
+        lat=start_lat,
+        lon=start_lon,
+        is_playing_audio=False,
+        device_id="laptop",
+        now=now - 65.0,
+    )
+    assert not laptop_ended
+    phone_status = session.compute_trigger_status(
+        walk_config, auto_trigger_enabled=True, device_id="phone"
+    )
+    assert phone_status.is_playing_audio
+    assert not phone_status.should_trigger
+
+    # Phone pauses mid-clip at start_lat, start_lon
     session.update_audio_state(
         lat=start_lat,
         lon=start_lon,
         is_playing_audio=False,
         is_paused_audio=True,
+        device_id="phone",
         now=now - 60.0,
     )
     # Walked 200m (>150m), but only paused for 60s (<180s) -> hold stays active
-    status_recent = session.compute_trigger_status(walk_config)
+    status_recent = session.compute_trigger_status(
+        walk_config, auto_trigger_enabled=True, device_id="phone"
+    )
     assert not status_recent.should_trigger
     assert status_recent.is_paused_audio
 
     # Paused for 200s (>180s), but still standing near pause spot (<150m) -> hold stays active
-    session.paused_at = now - 200.0
-    session.paused_location = (moved_lat, moved_lon)
-    status_nearby = session.compute_trigger_status(walk_config)
+    phone_pb = session.get_device_playback("phone")
+    assert phone_pb is not None
+    phone_pb.paused_at = now - 200.0
+    phone_pb.paused_location = (moved_lat, moved_lon)
+    status_nearby = session.compute_trigger_status(
+        walk_config, auto_trigger_enabled=True, device_id="phone"
+    )
     assert not status_nearby.should_trigger
     assert status_nearby.is_paused_audio
 
     # Paused for 200s (>180s) AND walked ~200m (>150m) from pause spot -> hold expires!
-    session.paused_location = (start_lat, start_lon)
-    status_expired = session.compute_trigger_status(walk_config)
+    phone_pb.paused_location = (start_lat, start_lon)
+    status_expired = session.compute_trigger_status(
+        walk_config, auto_trigger_enabled=True, device_id="phone"
+    )
     assert not status_expired.is_paused_audio
     assert status_expired.should_trigger
+
+    # Per-device current_location isolation: laptop pinging far away must not skew phone distance
+    session.update_device_location(
+        CurrentLocation(
+            lat=start_lat,
+            lon=start_lon,
+            short_label="Start",
+            full_address="Start",
+            timestamp=now,
+        ),
+        device_id="phone",
+    )
+    session.update_device_location(
+        CurrentLocation(
+            lat=moved_lat,
+            lon=moved_lon,
+            short_label="Home",
+            full_address="Home",
+            timestamp=now + 1.0,
+        ),
+        device_id="laptop",
+    )
+    phone_dist_status = session.compute_trigger_status(
+        walk_config, auto_trigger_enabled=True, device_id="phone"
+    )
+    assert phone_dist_status.distance_moved_m == pytest.approx(0.0, abs=1.0)
+    assert not phone_dist_status.should_trigger
+    assert session.resolve_coords(None, None, device_id="phone") == (start_lat, start_lon, None)
+    assert session.resolve_coords(None, None, device_id="laptop") == (moved_lat, moved_lon, None)
+
+    # Reset preserves per-device auto_trigger_enabled while clearing playback/location state
+    session.set_device_auto_trigger("phone", True)
+    session.reset(persist_deactivate=False)
+    after_reset = session.compute_trigger_status(walk_config, device_id="phone")
+    assert after_reset.auto_trigger_enabled is True
+    assert not after_reset.is_playing_audio
+    assert not after_reset.is_paused_audio
 
 
 def test_session_manager_eviction() -> None:
     mgr = SessionManager(max_sessions=2)
-    s1 = mgr.get("c1")
+    s1 = mgr.get("anon:c1")
     s1.last_active_at = 100.0
-    s2 = mgr.get("c2")
+    s2 = mgr.get("anon:c2")
     s2.last_active_at = 200.0
-    mgr.get("c3")
-    assert "c1" not in mgr._sessions
-    assert "c2" in mgr._sessions
-    assert "c3" in mgr._sessions
+    mgr.get("anon:c3")
+    assert "anon:c1" not in mgr._sessions
+    assert "anon:c2" in mgr._sessions
+    assert "anon:c3" in mgr._sessions
+
+    mgr.evict("anon:c2")
+    assert "anon:c2" not in mgr._sessions
+    s_async = asyncio.run(mgr.get_async("profile:elmo", profile_id="elmo"))
+    assert s_async.owner_id == "profile:elmo"
+    assert s_async.profile_id == "elmo"
 
 
 def test_walk_session_forwards_thinking_level() -> None:
     fake_gemini = FakeGeminiClient(
         [GeminiTextResult(text="Narration text.", search_queries=[], sources=[])]
     )
-    sess = WalkSession(client_id="elmo", gemini=fake_gemini)
+    sess = WalkSession(owner_id="profile:elmo", gemini=fake_gemini)
     cfg = AppConfig(
         gemini=GeminiConfig(
             model="gemini-4-hydrogen",
@@ -208,10 +305,12 @@ def test_walk_session_forwards_thinking_level() -> None:
     assert fake_gemini.text_calls[0]["thinking_level"] == "high"
 
 
-def test_same_second_multiple_resets_produce_unique_session_ids() -> None:
-    session = WalkSession(client_id="elmo")
+def test_same_second_multiple_resets_produce_unique_readable_session_ids() -> None:
+    session = WalkSession(owner_id="profile:elmo")
+    assert "_elmo_" in session.session_id
     seen = {session.session_id}
     for _ in range(5):
         session.reset(persist_deactivate=False)
+        assert "_elmo_" in session.session_id
         assert session.session_id not in seen
         seen.add(session.session_id)

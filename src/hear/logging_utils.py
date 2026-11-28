@@ -15,21 +15,31 @@ from typing import Any
 from hear.db import HearDB
 from hear.models.events import BackendEventType, EventLevel, EventSource
 
-_ctx_client_id: ContextVar[str | None] = ContextVar("hear_client_id", default=None)
+_ctx_owner_id: ContextVar[str | None] = ContextVar("hear_owner_id", default=None)
+_ctx_profile_id: ContextVar[str | None] = ContextVar("hear_profile_id", default=None)
+_ctx_device_id: ContextVar[str | None] = ContextVar("hear_device_id", default=None)
 _ctx_session_id: ContextVar[str | None] = ContextVar("hear_session_id", default=None)
 
 
 @contextmanager
 def bind_event_context(
-    *, client_id: str | None = None, session_id: str | None = None
+    *,
+    owner_id: str | None = None,
+    profile_id: str | None = None,
+    device_id: str | None = None,
+    session_id: str | None = None,
 ) -> Generator[None]:
     """Bind request/session correlation IDs for nested EventLogger calls."""
-    tok_client = _ctx_client_id.set(client_id)
+    tok_owner = _ctx_owner_id.set(owner_id)
+    tok_profile = _ctx_profile_id.set(profile_id)
+    tok_device = _ctx_device_id.set(device_id)
     tok_session = _ctx_session_id.set(session_id)
     try:
         yield
     finally:
-        _ctx_client_id.reset(tok_client)
+        _ctx_owner_id.reset(tok_owner)
+        _ctx_profile_id.reset(tok_profile)
+        _ctx_device_id.reset(tok_device)
         _ctx_session_id.reset(tok_session)
 
 
@@ -64,15 +74,10 @@ class CloudJsonFormatter(logging.Formatter):
             "logger": record.name,
             "message": record.getMessage(),
         }
-        event_type = getattr(record, "event_type", None)
-        if event_type:
-            entry["event_type"] = event_type
-        client_id = getattr(record, "client_id", None)
-        if client_id:
-            entry["client_id"] = client_id
-        session_id = getattr(record, "session_id", None)
-        if session_id:
-            entry["session_id"] = session_id
+        for attr in ("event_type", "owner_id", "profile_id", "device_id", "session_id"):
+            val = getattr(record, attr, None)
+            if val:
+                entry[attr] = val
         payload = getattr(record, "payload", None)
         if isinstance(payload, dict) and payload:
             entry["payload"] = payload
@@ -112,11 +117,15 @@ class EventLogger:
         *,
         level: EventLevel,
         session_id: str | None,
-        client_id: str | None,
+        owner_id: str | None,
+        profile_id: str | None,
+        device_id: str | None,
         payload: dict[str, Any],
-    ) -> tuple[str | None, str | None]:
+    ) -> tuple[str | None, str | None, str | None, str | None]:
         resolved_session_id = session_id if session_id is not None else _ctx_session_id.get()
-        resolved_client_id = client_id if client_id is not None else _ctx_client_id.get()
+        resolved_owner_id = owner_id if owner_id is not None else _ctx_owner_id.get()
+        resolved_profile_id = profile_id if profile_id is not None else _ctx_profile_id.get()
+        resolved_device_id = device_id if device_id is not None else _ctx_device_id.get()
         py_level = _EVENT_LEVEL_TO_PY.get(level, logging.INFO)
         self._logger.log(
             py_level,
@@ -124,11 +133,13 @@ class EventLogger:
             extra={
                 "event_type": str(event_type),
                 "session_id": resolved_session_id,
-                "client_id": resolved_client_id,
+                "owner_id": resolved_owner_id,
+                "profile_id": resolved_profile_id,
+                "device_id": resolved_device_id,
                 "payload": payload,
             },
         )
-        return resolved_session_id, resolved_client_id
+        return resolved_session_id, resolved_owner_id, resolved_profile_id, resolved_device_id
 
     def log(
         self,
@@ -136,16 +147,22 @@ class EventLogger:
         *,
         level: EventLevel = EventLevel.INFO,
         session_id: str | None = None,
-        client_id: str | None = None,
+        owner_id: str | None = None,
+        profile_id: str | None = None,
+        device_id: str | None = None,
         persist: bool = True,
         **payload: Any,
     ) -> None:
-        resolved_session_id, resolved_client_id = self._emit(
-            event_type,
-            level=level,
-            session_id=session_id,
-            client_id=client_id,
-            payload=payload,
+        resolved_session_id, resolved_owner_id, resolved_profile_id, resolved_device_id = (
+            self._emit(
+                event_type,
+                level=level,
+                session_id=session_id,
+                owner_id=owner_id,
+                profile_id=profile_id,
+                device_id=device_id,
+                payload=payload,
+            )
         )
         if persist and self._store is not None:
             try:
@@ -155,7 +172,9 @@ class EventLogger:
                     event_type=event_type,
                     payload=payload,
                     session_id=resolved_session_id,
-                    client_id=resolved_client_id,
+                    owner_id=resolved_owner_id,
+                    profile_id=resolved_profile_id,
+                    device_id=resolved_device_id,
                     ts=time.time(),
                 )
             except Exception as exc:  # noqa: BLE001
@@ -167,16 +186,22 @@ class EventLogger:
         *,
         level: EventLevel = EventLevel.INFO,
         session_id: str | None = None,
-        client_id: str | None = None,
+        owner_id: str | None = None,
+        profile_id: str | None = None,
+        device_id: str | None = None,
         persist: bool = True,
         **payload: Any,
     ) -> None:
-        resolved_session_id, resolved_client_id = self._emit(
-            event_type,
-            level=level,
-            session_id=session_id,
-            client_id=client_id,
-            payload=payload,
+        resolved_session_id, resolved_owner_id, resolved_profile_id, resolved_device_id = (
+            self._emit(
+                event_type,
+                level=level,
+                session_id=session_id,
+                owner_id=owner_id,
+                profile_id=profile_id,
+                device_id=device_id,
+                payload=payload,
+            )
         )
         if persist and self._store is not None:
             try:
@@ -187,7 +212,9 @@ class EventLogger:
                     event_type=event_type,
                     payload=payload,
                     session_id=resolved_session_id,
-                    client_id=resolved_client_id,
+                    owner_id=resolved_owner_id,
+                    profile_id=resolved_profile_id,
+                    device_id=resolved_device_id,
                     ts=time.time(),
                 )
             except Exception as exc:  # noqa: BLE001
