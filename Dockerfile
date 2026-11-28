@@ -17,8 +17,9 @@ COPY --from=litestream/litestream:0.5 /usr/local/bin/litestream /usr/local/bin/l
 
 # Install Python 3.15 and project dependencies
 COPY pyproject.toml uv.lock README.md ./
+RUN uv sync --frozen --no-dev --no-install-project --python 3.15
 COPY src ./src
-RUN uv sync --frozen --no-dev --python 3.15
+RUN uv sync --frozen --no-dev --no-editable --python 3.15
 
 COPY config.yaml ./
 COPY deploy/litestream.yml /etc/litestream.yml
