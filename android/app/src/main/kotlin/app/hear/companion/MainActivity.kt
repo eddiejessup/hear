@@ -51,7 +51,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -278,20 +277,7 @@ class MainActivity : ComponentActivity() {
             )
           }
 
-          Text(
-            text =
-              when {
-                !status.lastError.isNullOrBlank() -> "⚠ ${status.lastError}"
-                status.isGenerating -> "Generating audio…"
-                status.isWalking -> "Background GPS active"
-                else -> activeUrl.removePrefix("https://").removePrefix("http://")
-              },
-            color = if (!status.lastError.isNullOrBlank()) Color(0xFFFCD34D) else Color(0xFF94A3B8),
-            fontSize = 12.sp,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
-          )
+          Spacer(modifier = Modifier.weight(1f))
 
           OutlinedButton(
             onClick = { webView?.reload() },
