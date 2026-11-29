@@ -413,6 +413,13 @@ def create_app(
             return HTMLResponse("<h1>static/index.html not found</h1>", status_code=404)
         return FileResponse(index_file, media_type="text/html")
 
+    @app.get("/favicon.ico", response_model=None, include_in_schema=False)
+    async def favicon() -> Response:
+        favicon_file = c.paths.static_dir / "favicon.png"
+        if not favicon_file.exists():
+            raise HTTPException(status_code=404, detail="Favicon not found")
+        return FileResponse(favicon_file, media_type="image/png")
+
     @app.get("/api/profiles")
     async def list_profiles() -> ProfilesResponse:
         records = await asyncio.to_thread(c.db.list_profiles)
