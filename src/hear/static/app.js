@@ -123,15 +123,20 @@ function renderStateUI() {
 
   const locLabel = document.getElementById("locLabel");
   if (coords) {
+    locLabel.hidden = false;
     locLabel.textContent =
       coords.short_label || `${coords.lat.toFixed(5)}, ${coords.lon.toFixed(5)}`;
   } else if (nativeIdle) {
-    locLabel.textContent = "Tap Start Walk for GPS (or use Sim)";
+    locLabel.hidden = true;
+    locLabel.textContent = "";
   } else if (gpsStatus === GpsState.UNSUPPORTED) {
+    locLabel.hidden = false;
     locLabel.textContent = "Geolocation not supported in this browser";
   } else if (gpsStatus === GpsState.ERROR && appState.gps.lastError) {
+    locLabel.hidden = false;
     locLabel.textContent = `GPS waiting (${appState.gps.lastError}) — or use Sim`;
   } else {
+    locLabel.hidden = false;
     locLabel.textContent = "Waiting for GPS lock…";
   }
 
@@ -263,8 +268,7 @@ function bindDomEvents() {
   document.getElementById("profileBadge").addEventListener("click", drawers.openConfigDrawer);
   document.getElementById("autoToggleBtn").addEventListener("click", drawers.toggleAutoTrigger);
   document.getElementById("newWalkBtn").addEventListener("click", drawers.startNewWalk);
-  document.getElementById("openSimBtn").addEventListener("click", drawers.openSimDrawer);
-  document.getElementById("openConfigBtn").addEventListener("click", drawers.openConfigDrawer);
+  document.getElementById("openSettingsBtn").addEventListener("click", drawers.openConfigDrawer);
 
   document.getElementById("statusGateBadge").addEventListener("click", (event) => {
     const isOpen = document.getElementById("stateInspectorPanel").classList.toggle("open");
@@ -284,12 +288,7 @@ function bindDomEvents() {
     audio.playAudioUrl(btn.dataset.audioUrl, btn.dataset.title, btn.dataset.subtitle);
   });
 
-  // Simulator drawer events
-  const simBackdrop = document.getElementById("simBackdrop");
-  simBackdrop.addEventListener("click", (event) => {
-    if (event.target === simBackdrop) drawers.closeSimDrawer();
-  });
-  document.getElementById("closeSimBtn").addEventListener("click", drawers.closeSimDrawer);
+  // Simulator controls inside Settings drawer
   document.querySelectorAll("[data-sim-preset]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const [lat, lon] = btn.dataset.simPreset.split(",").map(Number);

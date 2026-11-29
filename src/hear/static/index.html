@@ -23,8 +23,7 @@
       <div class="top-actions">
         <button type="button" id="autoToggleBtn" class="icon-btn">Auto: OFF</button>
         <button type="button" id="newWalkBtn" class="icon-btn" title="Archive current walk in history and start a fresh session">New Walk</button>
-        <button type="button" id="openSimBtn" class="icon-btn">Sim</button>
-        <button type="button" id="openConfigBtn" class="icon-btn">Config</button>
+        <button type="button" id="openSettingsBtn" class="icon-btn">Settings</button>
       </div>
     </div>
 
@@ -83,53 +82,11 @@
     </form>
   </footer>
 
-  <!-- Simulator / Desktop Test Drawer -->
-  <div id="simBackdrop" class="drawer-backdrop">
-    <div class="drawer">
-      <div class="drawer-header">
-        <span>Location Simulator &amp; Session</span>
-        <button id="closeSimBtn" class="icon-btn">✕</button>
-      </div>
-      <div style="font-size: 0.82rem; color: var(--muted);">
-        Use simulated coordinates to test at your desk, or nudge your position by 150m to test auto-triggering.
-      </div>
-      <div class="field-row">
-        <div class="field-group">
-          <label>Latitude</label>
-          <input type="number" step="0.00001" id="simLat" placeholder="51.5142" />
-        </div>
-        <div class="field-group">
-          <label>Longitude</label>
-          <input type="number" step="0.00001" id="simLon" placeholder="-0.0885" />
-        </div>
-      </div>
-      <div style="display: flex; flex-wrap: wrap; gap: 6px;">
-        <button class="icon-btn" data-sim-preset="51.5142,-0.0885">London (Cornhill)</button>
-        <button class="icon-btn" data-sim-preset="48.8566,2.3522">Paris (Hôtel de Ville)</button>
-        <button class="icon-btn" data-sim-preset="40.7145,-73.9988">NYC (Chatham Sq)</button>
-        <button class="icon-btn" data-sim-preset="41.8955,12.4768">Rome (Campo de' Fiori)</button>
-      </div>
-      <div style="display: flex; gap: 8px; flex-wrap: wrap;">
-        <button id="applySimBtn" class="send-btn">Teleport Here</button>
-        <button id="nudgeNorthBtn" class="icon-btn">Walk 150m North ↑</button>
-        <button id="nudgeEastBtn" class="icon-btn">Walk 150m East →</button>
-        <button id="resumeGpsBtn" class="icon-btn">Use Real Phone GPS</button>
-      </div>
-      <hr style="border: none; border-top: 1px solid var(--border); width: 100%;" />
-      <div class="field-group">
-        <label>Debug &amp; Build Info</label>
-        <div id="debugInfoBox" style="background: var(--bg); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; font-size: 0.78rem; color: var(--muted); line-height: 1.65; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;">
-          Loading build info…
-        </div>
-      </div>
-    </div>
-  </div>
-
-  <!-- Profile & Config Drawer -->
+  <!-- Settings Drawer (Profile, Config, Simulator & Build Info) -->
   <div id="configBackdrop" class="drawer-backdrop">
     <div class="drawer">
       <div class="drawer-header">
-        <span>Profile &amp; Configuration</span>
+        <span>Settings</span>
         <button type="button" id="closeConfigBtn" class="icon-btn">✕</button>
       </div>
 
@@ -235,6 +192,44 @@
       <div id="configActions" class="config-actions">
         <button type="button" id="saveConfigBtn" class="narrate-btn">Save Profile Config</button>
         <button type="button" id="resetConfigBtn" class="icon-btn">Reset to Server Default</button>
+      </div>
+
+      <hr style="border: none; border-top: 1px solid var(--border); width: 100%;" />
+      <div class="field-group">
+        <label>Location Simulator</label>
+        <div style="font-size: 0.82rem; color: var(--muted);">
+          Use simulated coordinates to test at your desk, or nudge your position by 150m to test auto-triggering.
+        </div>
+      </div>
+      <div class="field-row">
+        <div class="field-group">
+          <label>Latitude</label>
+          <input type="number" step="0.00001" id="simLat" placeholder="51.5142" />
+        </div>
+        <div class="field-group">
+          <label>Longitude</label>
+          <input type="number" step="0.00001" id="simLon" placeholder="-0.0885" />
+        </div>
+      </div>
+      <div style="display: flex; flex-wrap: wrap; gap: 6px;">
+        <button type="button" class="icon-btn" data-sim-preset="51.5142,-0.0885">London (Cornhill)</button>
+        <button type="button" class="icon-btn" data-sim-preset="48.8566,2.3522">Paris (Hôtel de Ville)</button>
+        <button type="button" class="icon-btn" data-sim-preset="40.7145,-73.9988">NYC (Chatham Sq)</button>
+        <button type="button" class="icon-btn" data-sim-preset="41.8955,12.4768">Rome (Campo de' Fiori)</button>
+      </div>
+      <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+        <button type="button" id="applySimBtn" class="send-btn">Teleport Here</button>
+        <button type="button" id="nudgeNorthBtn" class="icon-btn">Walk 150m North ↑</button>
+        <button type="button" id="nudgeEastBtn" class="icon-btn">Walk 150m East →</button>
+        <button type="button" id="resumeGpsBtn" class="icon-btn">Use Real Phone GPS</button>
+      </div>
+
+      <hr style="border: none; border-top: 1px solid var(--border); width: 100%;" />
+      <div class="field-group">
+        <label>Debug &amp; Build Info</label>
+        <div id="debugInfoBox" style="background: var(--bg); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; font-size: 0.78rem; color: var(--muted); line-height: 1.65; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;">
+          Loading build info…
+        </div>
       </div>
     </div>
   </div>

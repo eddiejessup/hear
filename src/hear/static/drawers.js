@@ -206,19 +206,6 @@ export function createDrawersController({
     renderConfigLenses(state.currentConfig.lenses || []);
   }
 
-  function openSimDrawer() {
-    syncStateFromServer();
-    if (state.gps.coords) {
-      document.getElementById("simLat").value = state.gps.coords.lat.toFixed(5);
-      document.getElementById("simLon").value = state.gps.coords.lon.toFixed(5);
-    }
-    document.getElementById("simBackdrop").classList.add("open");
-  }
-
-  function closeSimDrawer() {
-    document.getElementById("simBackdrop").classList.remove("open");
-  }
-
   function applySimCoords() {
     const lat = parseFloat(document.getElementById("simLat").value);
     const lon = parseFloat(document.getElementById("simLon").value);
@@ -235,7 +222,7 @@ export function createDrawersController({
       "gps_simulated"
     );
     sendPing(false);
-    closeSimDrawer();
+    closeConfigDrawer();
   }
 
   function setSimPreset(lat, lon) {
@@ -266,7 +253,7 @@ export function createDrawersController({
       },
       "gps_real"
     );
-    closeSimDrawer();
+    closeConfigDrawer();
     startGpsWatch();
   }
 
@@ -291,7 +278,6 @@ export function createDrawersController({
       document.getElementById("feed").innerHTML =
         `<div id="emptyState" class="empty-state">New walk started. Previous walk saved in history.</div>`;
       recordSessionReset(data.session_id);
-      closeSimDrawer();
     }
   }
 
@@ -396,6 +382,10 @@ export function createDrawersController({
 
   async function openConfigDrawer() {
     await syncStateFromServer();
+    if (state.gps.coords) {
+      document.getElementById("simLat").value = state.gps.coords.lat.toFixed(5);
+      document.getElementById("simLon").value = state.gps.coords.lon.toFixed(5);
+    }
     populateConfigDrawerUI();
     document.getElementById("configBackdrop").classList.add("open");
   }
@@ -543,8 +533,6 @@ export function createDrawersController({
   }
 
   return {
-    openSimDrawer,
-    closeSimDrawer,
     setSimPreset,
     applySimCoords,
     nudgeSim,
