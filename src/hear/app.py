@@ -653,11 +653,18 @@ def create_app(
     async def get_audio(filename: str) -> FileResponse:
         safe_name = Path(filename).name
         file_path = c.paths.audio_dir / safe_name
-        if not file_path.exists():
+        if not file_path.is_file():
             raise HTTPException(status_code=404, detail="Audio file not found")
+        media_types = {
+            ".ogg": "audio/ogg",
+            ".opus": "audio/ogg",
+            ".wav": "audio/wav",
+            ".mp3": "audio/mpeg",
+        }
+        media_type = media_types.get(file_path.suffix.lower(), "application/octet-stream")
         return FileResponse(
             file_path,
-            media_type="audio/wav",
+            media_type=media_type,
             headers={"Cache-Control": "private, max-age=86400, immutable"},
         )
 

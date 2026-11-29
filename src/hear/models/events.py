@@ -30,6 +30,7 @@ class BackendEventType(StrEnum):
     GEO_NOMINATIM_OK = "geo_nominatim_ok"
     GEO_NOMINATIM_ERROR = "geo_nominatim_error"
     GEMINI_TEXT_ERROR = "gemini_text_error"
+    GEMINI_TTS_COMPLETED = "gemini_tts_completed"
     GEMINI_TTS_ERROR = "gemini_tts_error"
 
 

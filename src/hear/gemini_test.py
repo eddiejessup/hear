@@ -1,16 +1,18 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import os
+import subprocess
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
 from fastapi import HTTPException
 
 from hear.db import HearDB
-from hear.gemini import GeminiClient, pcm_to_wav_bytes, prune_old_audio_files
+from hear.gemini import GeminiClient, encode_tts_audio, pcm_to_wav_bytes, prune_old_audio_files
 from hear.logging_utils import EventLogger, bind_event_context, set_event_session_id
 from hear.models.config import AppConfig, GeminiConfig, LensConfig
 from hear.models.events import BackendEventType
@@ -27,14 +29,124 @@ from hear.testing import FakeGeminiClient, make_geo
 
 def test_prune_old_audio_files(tmp_path: Path) -> None:
     for i in range(5):
-        f = tmp_path / f"clip_{i}.wav"
-        f.write_bytes(pcm_to_wav_bytes(b"\x00\x00" * 100))
+        ext = ".ogg" if i % 2 else ".wav"
+        f = tmp_path / f"clip_{i}{ext}"
+        f.write_bytes(b"OggS" if ext == ".ogg" else pcm_to_wav_bytes(b"\x00\x00" * 100))
         mtime = 1000.0 + i
         os.utime(f, (mtime, mtime))
 
     prune_old_audio_files(tmp_path, max_files=3)
-    remaining = sorted(p.name for p in tmp_path.glob("*.wav"))
-    assert remaining == ["clip_2.wav", "clip_3.wav", "clip_4.wav"]
+    remaining = sorted(p.name for p in tmp_path.iterdir())
+    assert remaining == ["clip_2.wav", "clip_3.ogg", "clip_4.wav"]
+
+
+def test_encode_tts_audio_ffmpeg_and_fallback(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    pcm = b"\x01\x02" * 50
+
+    with (
+        caplog.at_level("DEBUG", logger="hear.gemini"),
+        patch("hear.gemini.shutil.which", return_value=None),
+    ):
+        wav_bytes, ext = encode_tts_audio(pcm, sample_rate=24000)
+    assert ext == ".wav"
+    assert wav_bytes.startswith(b"RIFF")
+    assert any(
+        "route=wav_fallback" in rec.message and "is_wav=False" in rec.message
+        for rec in caplog.records
+    )
+
+    caplog.clear()
+    fake_proc = subprocess.CompletedProcess(args=["ffmpeg"], returncode=0, stdout=b"OggS\x00fake")
+    with (
+        caplog.at_level("DEBUG", logger="hear.gemini"),
+        patch("hear.gemini.shutil.which", return_value="/usr/bin/ffmpeg"),
+        patch("hear.gemini.subprocess.run", return_value=fake_proc) as mock_run,
+    ):
+        ogg_bytes, ext = encode_tts_audio(pcm, sample_rate=24000)
+    assert ext == ".ogg"
+    assert ogg_bytes == b"OggS\x00fake"
+    cmd = mock_run.call_args.args[0]
+    assert "libopus" in cmd
+    assert "-f" in cmd
+    assert "s16le" in cmd
+    assert any(
+        "route=ffmpeg_ogg" in rec.message and "encode_ms=" in rec.message for rec in caplog.records
+    )
+
+    # Existing RIFF input uses -f wav when ffmpeg is available, and falls back on error
+    caplog.clear()
+    with (
+        caplog.at_level("DEBUG", logger="hear.gemini"),
+        patch("hear.gemini.shutil.which", return_value="/usr/bin/ffmpeg"),
+        patch(
+            "hear.gemini.subprocess.run",
+            side_effect=subprocess.CalledProcessError(1, "ffmpeg", stderr=b"encode err"),
+        ) as mock_err_run,
+    ):
+        fallback_bytes, ext = encode_tts_audio(wav_bytes, sample_rate=24000)
+    assert ext == ".wav"
+    assert fallback_bytes == wav_bytes
+    err_cmd = mock_err_run.call_args.args[0]
+    assert "-f" in err_cmd
+    assert "wav" in err_cmd
+    assert any(
+        "is_wav=True" in rec.message and "wav_passthrough" in rec.message for rec in caplog.records
+    )
+
+    # End-to-end generate_tts writes .ogg, returns /api/audio/*.ogg, and emits GEMINI_TTS_COMPLETED
+    b64_pcm = base64.b64encode(pcm).decode("ascii")
+    mock_http = AsyncMock(spec=httpx.AsyncClient)
+    mock_http.post.return_value = httpx.Response(
+        200,
+        json={
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {"inlineData": {"data": b64_pcm, "mimeType": "audio/pcm;rate=24000"}}
+                        ]
+                    }
+                }
+            ]
+        },
+    )
+    ev_logger = EventLogger(store=None)
+    emitted: list[tuple[str, dict[str, object]]] = []
+    orig_emit = ev_logger._emit
+
+    def _capture_emit(event_type, **kwargs):
+        emitted.append((str(event_type), dict(kwargs["payload"])))
+        return orig_emit(event_type, **kwargs)
+
+    gemini = GeminiClient(
+        audio_dir=tmp_path,
+        api_key="fake-key",
+        event_logger=ev_logger,
+        http_client=mock_http,
+    )
+    with (
+        patch.object(ev_logger, "_emit", side_effect=_capture_emit),
+        patch("hear.gemini.shutil.which", return_value="/usr/bin/ffmpeg"),
+        patch("hear.gemini.subprocess.run", return_value=fake_proc),
+    ):
+        audio_url = asyncio.run(gemini.generate_tts("Hello world"))
+    assert audio_url is not None
+    assert audio_url.endswith(".ogg")
+    saved = list(tmp_path.glob("*.ogg"))
+    assert len(saved) == 1
+    assert saved[0].read_bytes() == b"OggS\x00fake"
+    assert len(emitted) == 1
+    ev_name, ev_payload = emitted[0]
+    assert ev_name == BackendEventType.GEMINI_TTS_COMPLETED
+    assert ev_payload["route"] == "ffmpeg_ogg"
+    assert ev_payload["format"] == "ogg"
+    assert ev_payload["is_wav_input"] is False
+    assert ev_payload["raw_bytes"] == len(pcm)
+    assert ev_payload["encoded_bytes"] == len(b"OggS\x00fake")
+    assert isinstance(ev_payload["encode_latency_ms"], int)
+    assert isinstance(ev_payload["tts_api_latency_ms"], int)
 
 
 def test_empty_gemini_response_raises_502(tmp_path: Path) -> None:

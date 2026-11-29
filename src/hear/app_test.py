@@ -102,6 +102,8 @@ def test_cookie_auth_and_profile_unquote_url_encoded_values(tmp_path: Path) -> N
     test_app = make_test_app(tmp_path / "special", auth_token=special_token)
     audio_file = test_app.state.container.paths.audio_dir / "clip.wav"
     audio_file.write_bytes(pcm_to_wav_bytes(b"\x00\x00" * 10))
+    ogg_file = test_app.state.container.paths.audio_dir / "clip.ogg"
+    ogg_file.write_bytes(b"OggS\x00test")
 
     with TestClient(test_app) as client:
         client.cookies.set("hear_token", quote(special_token, safe=""))
@@ -113,6 +115,11 @@ def test_cookie_auth_and_profile_unquote_url_encoded_values(tmp_path: Path) -> N
 
         audio_resp = client.get("/api/audio/clip.wav")
         assert audio_resp.status_code == 200
+        assert audio_resp.headers["content-type"].startswith("audio/wav")
+
+        ogg_resp = client.get("/api/audio/clip.ogg")
+        assert ogg_resp.status_code == 200
+        assert ogg_resp.headers["content-type"].startswith("audio/ogg")
 
     # Raw header containing literal %2B is NOT unquoted
     literal_percent_token = "tok%2Ben"
