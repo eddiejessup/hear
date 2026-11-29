@@ -43,8 +43,11 @@ export function renderDebugInfo(
 
 export function updateAutoTriggerButton(enabled) {
   const btn = document.getElementById("autoToggleBtn");
-  btn.textContent = enabled ? "Auto: ON" : "Auto: OFF";
-  btn.className = enabled ? "icon-btn active" : "icon-btn";
+  const label = enabled ? "Auto narration: ON" : "Auto narration: OFF";
+  btn.className = enabled ? "icon-btn icon-only active" : "icon-btn icon-only";
+  btn.setAttribute("aria-pressed", String(Boolean(enabled)));
+  btn.setAttribute("aria-label", label);
+  btn.title = label;
 }
 
 export function updateProfileBadge(activeProfile) {

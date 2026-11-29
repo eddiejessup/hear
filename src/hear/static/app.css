@@ -75,7 +75,8 @@ header {
   color: var(--text);
   border: 1px solid var(--border);
   border-radius: 10px;
-  padding: 4px 9px;
+  height: 30px;
+  padding: 0 9px;
   font-size: 0.8rem;
   font-weight: 500;
   cursor: pointer;
@@ -376,7 +377,9 @@ footer {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  padding: 6px 8px;
+  width: 32px;
+  height: 30px;
+  padding: 0;
 }
 @keyframes spin {
   to {
@@ -464,9 +467,14 @@ footer {
 }
 
 .profile-badge {
-  font-size: 0.74rem;
+  display: inline-flex;
+  align-items: center;
+  height: 30px;
+  border-radius: 10px;
+  font-size: 0.82rem;
   font-weight: 600;
-  max-width: 120px;
+  padding: 0 10px;
+  max-width: 130px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
