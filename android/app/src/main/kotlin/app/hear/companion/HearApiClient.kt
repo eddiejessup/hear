@@ -1,8 +1,6 @@
 package app.hear.companion
 
 import androidx.core.net.toUri
-import java.io.IOException
-import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -10,6 +8,8 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
+import java.io.IOException
+import java.util.concurrent.TimeUnit
 
 data class PingResult(
   val shortLabel: String?,
@@ -27,11 +27,14 @@ data class NarrateResult(
   val shortLabel: String?,
 )
 
-class HearApiClient(private val prefs: HearPrefs) {
+class HearApiClient(
+  private val prefs: HearPrefs,
+) {
   private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
   private val client =
-    OkHttpClient.Builder()
+    OkHttpClient
+      .Builder()
       .connectTimeout(15, TimeUnit.SECONDS)
       .readTimeout(90, TimeUnit.SECONDS)
       .writeTimeout(30, TimeUnit.SECONDS)
@@ -77,92 +80,94 @@ class HearApiClient(private val prefs: HearPrefs) {
     isPlayingAudio: Boolean,
     isPausedAudio: Boolean,
     audioJustEnded: Boolean,
-  ): Result<PingResult> =
-    withContext(Dispatchers.IO) {
-      runCatching {
-        val payload =
-          JSONObject().apply {
-            put("lat", lat)
-            put("lon", lon)
-            if (accuracy != null && accuracy.isFinite() && accuracy >= 0f) {
-              put("accuracy", accuracy.toDouble())
-            }
-            if (heading != null && heading.isFinite() && heading in 0f..360f) {
-              put("heading", heading.toDouble())
-            }
-            if (speed != null && speed.isFinite() && speed >= 0f) {
-              put("speed", speed.toDouble())
-            }
-            put("auto_trigger_enabled", prefs.autoTriggerEnabled)
-            put("is_playing_audio", isPlayingAudio)
-            put("is_paused_audio", isPausedAudio)
-            put("audio_just_ended", audioJustEnded)
+  ): Result<PingResult> = withContext(Dispatchers.IO) {
+    runCatching {
+      val payload =
+        JSONObject().apply {
+          put("lat", lat)
+          put("lon", lon)
+          if (accuracy != null && accuracy.isFinite() && accuracy >= 0f) {
+            put("accuracy", accuracy.toDouble())
           }
-
-        val request = buildPost("/api/ping", payload)
-        client.newCall(request).execute().use { response ->
-          val bodyStr = response.body?.string().orEmpty()
-          if (!response.isSuccessful) {
-            throw IOException("Ping HTTP ${response.code}: ${extractError(bodyStr)}")
+          if (heading != null && heading.isFinite() && heading in 0f..360f) {
+            put("heading", heading.toDouble())
           }
-          val root = JSONObject(bodyStr)
-          val location = root.optJSONObject("location")
-          val trigger = root.optJSONObject("trigger_status")
-          PingResult(
-            shortLabel = location?.optString("short_label")?.takeIf { it.isNotBlank() },
-            shouldTrigger = trigger?.optBoolean("should_trigger", false) ?: false,
-            triggerReason = trigger?.optString("trigger_reason")?.takeIf { it.isNotBlank() },
-            distanceMovedMeters = trigger?.optDoubleOrNull("distance_moved_m"),
-            minDistanceMeters = trigger?.optDoubleOrNull("min_distance_m"),
-          )
+          if (speed != null && speed.isFinite() && speed >= 0f) {
+            put("speed", speed.toDouble())
+          }
+          put("auto_trigger_enabled", prefs.autoTriggerEnabled)
+          put("is_playing_audio", isPlayingAudio)
+          put("is_paused_audio", isPausedAudio)
+          put("audio_just_ended", audioJustEnded)
         }
+
+      val request = buildPost("/api/ping", payload)
+      client.newCall(request).execute().use { response ->
+        val bodyStr = response.body.string()
+        if (!response.isSuccessful) {
+          throw IOException("Ping HTTP ${response.code}: ${extractError(bodyStr)}")
+        }
+        val root = JSONObject(bodyStr)
+        val location = root.optJSONObject("location")
+        val trigger = root.optJSONObject("trigger_status")
+        PingResult(
+          shortLabel = location?.optString("short_label")?.takeIf { it.isNotBlank() },
+          shouldTrigger = trigger?.optBoolean("should_trigger", false) ?: false,
+          triggerReason = trigger?.optString("trigger_reason")?.takeIf { it.isNotBlank() },
+          distanceMovedMeters = trigger?.optDoubleOrNull("distance_moved_m"),
+          minDistanceMeters = trigger?.optDoubleOrNull("min_distance_m"),
+        )
       }
     }
+  }
 
   suspend fun narrate(
     lat: Double?,
     lon: Double?,
     heading: Float?,
     reason: String,
-  ): Result<NarrateResult> =
-    withContext(Dispatchers.IO) {
-      runCatching {
-        val payload =
-          JSONObject().apply {
-            if (lat != null) put("lat", lat)
-            if (lon != null) put("lon", lon)
-            if (heading != null && heading.isFinite() && heading in 0f..360f) {
-              put("heading", heading.toDouble())
-            }
-            put("reason", reason)
+  ): Result<NarrateResult> = withContext(Dispatchers.IO) {
+    runCatching {
+      val payload =
+        JSONObject().apply {
+          if (lat != null) put("lat", lat)
+          if (lon != null) put("lon", lon)
+          if (heading != null && heading.isFinite() && heading in 0f..360f) {
+            put("heading", heading.toDouble())
           }
-
-        val request = buildPost("/api/narrate", payload)
-        client.newCall(request).execute().use { response ->
-          val bodyStr = response.body?.string().orEmpty()
-          if (!response.isSuccessful) {
-            throw IOException("Narrate HTTP ${response.code}: ${extractError(bodyStr)}")
-          }
-          val root = JSONObject(bodyStr)
-          val msg = root.getJSONObject("message")
-          val loc = msg.optJSONObject("location")
-          val lens = msg.optJSONObject("lens")
-          val shortLabel = loc?.optString("short_label")?.takeIf { it.isNotBlank() }
-          val lensName = lens?.optString("name")?.takeIf { it.isNotBlank() }
-          NarrateResult(
-            audioUrl = msg.optString("audio_url").takeIf { it.isNotBlank() && it != "null" },
-            title = shortLabel ?: "Hear Narration",
-            subtitle = lensName ?: "Historical Companion",
-            text = msg.optString("text", ""),
-            shortLabel = shortLabel,
-          )
+          put("reason", reason)
         }
+
+      val request = buildPost("/api/narrate", payload)
+      client.newCall(request).execute().use { response ->
+        val bodyStr = response.body.string()
+        if (!response.isSuccessful) {
+          throw IOException("Narrate HTTP ${response.code}: ${extractError(bodyStr)}")
+        }
+        val root = JSONObject(bodyStr)
+        val msg = root.getJSONObject("message")
+        val loc = msg.optJSONObject("location")
+        val lens = msg.optJSONObject("lens")
+        val shortLabel = loc?.optString("short_label")?.takeIf { it.isNotBlank() }
+        val lensName = lens?.optString("name")?.takeIf { it.isNotBlank() }
+        NarrateResult(
+          audioUrl = msg.optString("audio_url").takeIf { it.isNotBlank() && it != "null" },
+          title = shortLabel ?: "Hear Narration",
+          subtitle = lensName ?: "Historical Companion",
+          text = msg.optString("text", ""),
+          shortLabel = shortLabel,
+        )
       }
     }
+  }
 
-  private fun buildPost(path: String, payload: JSONObject): Request {
+  private fun buildPost(
+    path: String,
+    payload: JSONObject,
+  ): Request {
     val builder =
-      Request.Builder()
+      Request
+        .Builder()
         .url(resolveUrl(path))
         .post(payload.toString().toRequestBody(jsonMediaType))
     for ((k, v) in prefs.buildHeaders()) {

@@ -34,7 +34,6 @@ import com.google.android.gms.location.LocationRequest
 import com.google.android.gms.location.LocationResult
 import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.Priority
-import java.util.UUID
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -47,6 +46,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.util.UUID
 
 data class WalkStatus(
   val isWalking: Boolean = false,
@@ -110,13 +110,15 @@ class WalkService : MediaSessionService() {
     createNotificationChannel()
 
     val audioAttributes =
-      AudioAttributes.Builder()
+      AudioAttributes
+        .Builder()
         .setUsage(C.USAGE_MEDIA)
         .setContentType(C.AUDIO_CONTENT_TYPE_SPEECH)
         .build()
 
     exoPlayer =
-      ExoPlayer.Builder(this)
+      ExoPlayer
+        .Builder(this)
         .setAudioAttributes(audioAttributes, true)
         .setHandleAudioBecomingNoisy(true)
         .build()
@@ -127,24 +129,22 @@ class WalkService : MediaSessionService() {
     // and triple-tap (seekToPrevious) replays the current clip from the start.
     val forwardingPlayer =
       object : ForwardingPlayer(exoPlayer) {
-        override fun getAvailableCommands(): Player.Commands {
-          return super.getAvailableCommands()
-            .buildUpon()
-            .add(Player.COMMAND_SEEK_TO_NEXT)
-            .add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
-            .add(Player.COMMAND_SEEK_TO_PREVIOUS)
-            .add(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
-            .build()
-        }
+        override fun getAvailableCommands(): Player.Commands = super
+          .getAvailableCommands()
+          .buildUpon()
+          .add(Player.COMMAND_SEEK_TO_NEXT)
+          .add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
+          .add(Player.COMMAND_SEEK_TO_PREVIOUS)
+          .add(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
+          .build()
 
-        override fun isCommandAvailable(command: Int): Boolean {
-          return when (command) {
-            Player.COMMAND_SEEK_TO_NEXT,
-            Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM,
-            Player.COMMAND_SEEK_TO_PREVIOUS,
-            Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM -> true
-            else -> super.isCommandAvailable(command)
-          }
+        override fun isCommandAvailable(command: Int): Boolean = when (command) {
+          Player.COMMAND_SEEK_TO_NEXT,
+          Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM,
+          Player.COMMAND_SEEK_TO_PREVIOUS,
+          Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM,
+          -> true
+          else -> super.isCommandAvailable(command)
         }
 
         override fun seekToNext() {
@@ -176,18 +176,20 @@ class WalkService : MediaSessionService() {
       )
 
     mediaSession =
-      MediaSession.Builder(this, forwardingPlayer)
+      MediaSession
+        .Builder(this, forwardingPlayer)
         .setSessionActivity(openAppIntent)
         .build()
 
     _status.update { it.copy(playbackSpeed = prefs.playbackSpeed) }
   }
 
-  override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? {
-    return mediaSession
-  }
+  override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = mediaSession
 
-  override fun onUpdateNotification(session: MediaSession, startInForegroundRequired: Boolean) {
+  override fun onUpdateNotification(
+    session: MediaSession,
+    startInForegroundRequired: Boolean,
+  ) {
     // While a walk is active, keep our own location+mediaPlayback foreground notification
     // so Media3 never demotes the service or drops FOREGROUND_SERVICE_TYPE_LOCATION when paused.
     if (_status.value.isWalking) {
@@ -197,7 +199,11 @@ class WalkService : MediaSessionService() {
     super.onUpdateNotification(session, startInForegroundRequired)
   }
 
-  override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+  override fun onStartCommand(
+    intent: Intent?,
+    flags: Int,
+    startId: Int,
+  ): Int {
     super.onStartCommand(intent, flags, startId)
     val action = intent?.action
     if (action != null && action.startsWith("app.hear.companion.")) {
@@ -297,7 +303,8 @@ class WalkService : MediaSessionService() {
   private fun startLocationUpdates() {
     if (locationCallbackRegistered || !hasLocationPermission()) return
     val request =
-      LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 5_000L)
+      LocationRequest
+        .Builder(Priority.PRIORITY_HIGH_ACCURACY, 5_000L)
         .setMinUpdateIntervalMillis(3_000L)
         .setMinUpdateDistanceMeters(2f)
         .build()
@@ -359,10 +366,9 @@ class WalkService : MediaSessionService() {
       }
   }
 
-  private fun isPlayerPaused(): Boolean =
-    !exoPlayer.isPlaying &&
-      exoPlayer.playbackState == Player.STATE_READY &&
-      exoPlayer.currentPosition > 0L
+  private fun isPlayerPaused(): Boolean = !exoPlayer.isPlaying &&
+    exoPlayer.playbackState == Player.STATE_READY &&
+    exoPlayer.currentPosition > 0L
 
   private fun shouldSendPeriodicPing(loc: Location): Boolean {
     val autoEnabled = prefs.autoTriggerEnabled
@@ -372,8 +378,8 @@ class WalkService : MediaSessionService() {
     val paused = isPlayerPaused()
     if (
       snap.isPlayingAudio != playing ||
-        snap.isPausedAudio != paused ||
-        snap.autoTriggerEnabled != autoEnabled
+      snap.isPausedAudio != paused ||
+      snap.autoTriggerEnabled != autoEnabled
     ) {
       return true
     }
@@ -429,9 +435,9 @@ class WalkService : MediaSessionService() {
           updateNotification()
           if (
             ping.shouldTrigger &&
-              prefs.autoTriggerEnabled &&
-              !narrationInFlight &&
-              !exoPlayer.isPlaying
+            prefs.autoTriggerEnabled &&
+            !narrationInFlight &&
+            !exoPlayer.isPlaying
           ) {
             triggerNarration(
               reason = ping.triggerReason ?: "auto",
@@ -490,7 +496,11 @@ class WalkService : MediaSessionService() {
     }
   }
 
-  private fun playAudioUrl(rawUrl: String, title: String, subtitle: String) {
+  private fun playAudioUrl(
+    rawUrl: String,
+    title: String,
+    subtitle: String,
+  ) {
     val resolved = api.resolveAuthorizedAudioUrl(rawUrl)
     if (resolved == null) {
       Log.w(TAG, "Rejected unauthorized audio URL: $rawUrl")
@@ -500,16 +510,17 @@ class WalkService : MediaSessionService() {
       DefaultHttpDataSource.Factory().setDefaultRequestProperties(prefs.buildHeaders())
     val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
     val mediaItem =
-      MediaItem.Builder()
+      MediaItem
+        .Builder()
         .setUri(resolved)
         .setMediaMetadata(
-          MediaMetadata.Builder()
+          MediaMetadata
+            .Builder()
             .setTitle(title)
             .setArtist(subtitle)
             .setAlbumTitle("Hear")
-            .build()
-        )
-        .build()
+            .build(),
+        ).build()
 
     exoPlayer.setMediaSource(mediaSourceFactory.createMediaSource(mediaItem))
     exoPlayer.setPlaybackSpeed(prefs.playbackSpeed)
@@ -612,7 +623,8 @@ class WalkService : MediaSessionService() {
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
       )
 
-    return NotificationCompat.Builder(this, CHANNEL_ID)
+    return NotificationCompat
+      .Builder(this, CHANNEL_ID)
       .setSmallIcon(android.R.drawable.ic_btn_speak_now)
       .setContentTitle(title)
       .setContentText(distText)
@@ -630,10 +642,8 @@ class WalkService : MediaSessionService() {
     manager.notify(NOTIFICATION_ID, buildNotification())
   }
 
-  private fun hasLocationPermission(): Boolean {
-    return ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) ==
-      PackageManager.PERMISSION_GRANTED
-  }
+  private fun hasLocationPermission(): Boolean = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) ==
+    PackageManager.PERMISSION_GRANTED
 
   override fun onDestroy() {
     stopPingLoop()
@@ -673,17 +683,18 @@ class WalkService : MediaSessionService() {
     private val _status = MutableStateFlow(WalkStatus())
     val status: StateFlow<WalkStatus> = _status.asStateFlow()
 
-    private fun internalIntent(context: Context, action: String): Intent {
-      return Intent(context, WalkService::class.java).apply {
-        this.action = action
-        putExtra(EXTRA_INTERNAL_NONCE, INTERNAL_ACTION_NONCE)
-      }
+    private fun internalIntent(
+      context: Context,
+      action: String,
+    ): Intent = Intent(context, WalkService::class.java).apply {
+      this.action = action
+      putExtra(EXTRA_INTERNAL_NONCE, INTERNAL_ACTION_NONCE)
     }
 
     fun startWalk(context: Context) {
       if (
         ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) !=
-          PackageManager.PERMISSION_GRANTED
+        PackageManager.PERMISSION_GRANTED
       ) {
         _status.update { it.copy(lastError = "Location permission required") }
         return
@@ -696,7 +707,12 @@ class WalkService : MediaSessionService() {
       context.startService(internalIntent(context, ACTION_STOP_WALK))
     }
 
-    fun playAudio(context: Context, audioUrl: String, title: String, subtitle: String) {
+    fun playAudio(
+      context: Context,
+      audioUrl: String,
+      title: String,
+      subtitle: String,
+    ) {
       val intent =
         internalIntent(context, ACTION_PLAY_AUDIO).apply {
           putExtra(EXTRA_AUDIO_URL, audioUrl)
@@ -714,7 +730,10 @@ class WalkService : MediaSessionService() {
       context.startService(internalIntent(context, ACTION_STOP_AUDIO))
     }
 
-    fun setSpeed(context: Context, speed: Float) {
+    fun setSpeed(
+      context: Context,
+      speed: Float,
+    ) {
       val intent =
         internalIntent(context, ACTION_SET_SPEED).apply {
           putExtra(EXTRA_SPEED, speed)

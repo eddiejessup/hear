@@ -55,21 +55,30 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.core.net.toUri
 import org.json.JSONObject
 
 class MainActivity : ComponentActivity() {
   private lateinit var prefs: HearPrefs
   private var webView: WebView? = null
   private var pendingStartWalkAfterPermission = false
+  private var pendingReloadAfterLocalNetPermission = false
 
   private val permissionLauncher =
-    registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+    registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { results ->
       val fineGranted =
         ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) ==
           PackageManager.PERMISSION_GRANTED
       if (fineGranted && pendingStartWalkAfterPermission) {
         pendingStartWalkAfterPermission = false
         WalkService.startWalk(this)
+      }
+      if (
+        pendingReloadAfterLocalNetPermission &&
+        results[Manifest.permission.ACCESS_LOCAL_NETWORK] == true
+      ) {
+        pendingReloadAfterLocalNetPermission = false
+        webView?.loadUrl(prefs.serverUrl)
       }
     }
 
@@ -96,6 +105,7 @@ class MainActivity : ComponentActivity() {
         HearAppShell()
       }
     }
+    ensureLocalNetworkPermissionIfNeeded(prefs.serverUrl)
   }
 
   override fun onResume() {
@@ -113,15 +123,15 @@ class MainActivity : ComponentActivity() {
     val missing = mutableListOf<String>()
     if (
       ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) !=
-        PackageManager.PERMISSION_GRANTED
+      PackageManager.PERMISSION_GRANTED
     ) {
       missing.add(Manifest.permission.ACCESS_FINE_LOCATION)
       missing.add(Manifest.permission.ACCESS_COARSE_LOCATION)
     }
     if (
       Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-        ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
-          PackageManager.PERMISSION_GRANTED
+      ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+      PackageManager.PERMISSION_GRANTED
     ) {
       missing.add(Manifest.permission.POST_NOTIFICATIONS)
     }
@@ -134,31 +144,66 @@ class MainActivity : ComponentActivity() {
     }
   }
 
+  private fun ensureLocalNetworkPermissionIfNeeded(serverUrl: String) {
+    if (Build.VERSION.SDK_INT < 37) return
+    val host =
+      HearPrefs
+        .normalizeUrl(serverUrl)
+        .toUri()
+        .host
+        ?.lowercase()
+        .orEmpty()
+    if (!isLocalNetworkHost(host)) return
+    if (
+      ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_LOCAL_NETWORK) ==
+      PackageManager.PERMISSION_GRANTED
+    ) {
+      return
+    }
+    pendingReloadAfterLocalNetPermission = true
+    permissionLauncher.launch(arrayOf(Manifest.permission.ACCESS_LOCAL_NETWORK))
+  }
+
+  private fun isLocalNetworkHost(host: String): Boolean {
+    if (host.isEmpty() || host == "localhost" || host == "127.0.0.1" || host == "::1") {
+      return false
+    }
+    if (!host.contains('.') || host.endsWith(".local") || host.endsWith(".ts.net")) {
+      return true
+    }
+    val parts = host.split('.')
+    if (parts.size != 4) return false
+    val octets = parts.map { it.toIntOrNull() ?: return false }
+    val (a, b) = octets[0] to octets[1]
+    return a == 10 ||
+      (a == 172 && b in 16..31) ||
+      (a == 192 && b == 168) ||
+      (a == 100 && b in 64..127)
+  }
+
   private fun dispatchNativeEvent(payload: JSONObject) {
     val wv = webView ?: return
-    val js = "window.onHearNativeEvent && window.onHearNativeEvent(${payload});"
+    val js = "window.onHearNativeEvent && window.onHearNativeEvent($payload);"
     wv.post { wv.evaluateJavascript(js, null) }
   }
 
-  private fun buildStatusPayload(status: WalkStatus): JSONObject {
-    return JSONObject().apply {
-      put("type", "status")
-      put("isWalking", status.isWalking)
-      put("isGenerating", status.isGenerating)
-      put("playbackState", status.playbackState)
-      put("currentTitle", status.currentTitle ?: JSONObject.NULL)
-      put("shortLabel", status.shortLabel ?: JSONObject.NULL)
-      put("lat", status.lat ?: JSONObject.NULL)
-      put("lon", status.lon ?: JSONObject.NULL)
-      put("accuracy", status.accuracy?.toDouble() ?: JSONObject.NULL)
-      put("heading", status.heading?.toDouble() ?: JSONObject.NULL)
-      put("speed", status.speed?.toDouble() ?: JSONObject.NULL)
-      put("lastFixAtMs", status.lastFixAtMs ?: JSONObject.NULL)
-      put("lastPingAtMs", status.lastPingAtMs ?: JSONObject.NULL)
-      put("lastNarrationAtMs", status.lastNarrationAtMs)
-      put("lastAudioEndedAtMs", status.lastAudioEndedAtMs)
-      put("lastError", status.lastError ?: JSONObject.NULL)
-    }
+  private fun buildStatusPayload(status: WalkStatus): JSONObject = JSONObject().apply {
+    put("type", "status")
+    put("isWalking", status.isWalking)
+    put("isGenerating", status.isGenerating)
+    put("playbackState", status.playbackState)
+    put("currentTitle", status.currentTitle ?: JSONObject.NULL)
+    put("shortLabel", status.shortLabel ?: JSONObject.NULL)
+    put("lat", status.lat ?: JSONObject.NULL)
+    put("lon", status.lon ?: JSONObject.NULL)
+    put("accuracy", status.accuracy?.toDouble() ?: JSONObject.NULL)
+    put("heading", status.heading?.toDouble() ?: JSONObject.NULL)
+    put("speed", status.speed?.toDouble() ?: JSONObject.NULL)
+    put("lastFixAtMs", status.lastFixAtMs ?: JSONObject.NULL)
+    put("lastPingAtMs", status.lastPingAtMs ?: JSONObject.NULL)
+    put("lastNarrationAtMs", status.lastNarrationAtMs)
+    put("lastAudioEndedAtMs", status.lastAudioEndedAtMs)
+    put("lastError", status.lastError ?: JSONObject.NULL)
   }
 
   @SuppressLint("SetJavaScriptEnabled")
@@ -198,7 +243,10 @@ class MainActivity : ComponentActivity() {
           return true
         }
 
-        override fun onPageFinished(view: WebView?, url: String?) {
+        override fun onPageFinished(
+          view: WebView?,
+          url: String?,
+        ) {
           super.onPageFinished(view, url)
           if (HearPrefs.isSameOrigin(url, prefs.serverUrl)) {
             dispatchNativeEvent(buildStatusPayload(WalkService.status.value))
@@ -244,12 +292,17 @@ class MainActivity : ComponentActivity() {
     Surface(modifier = Modifier.fillMaxSize(), color = Color(0xFF0B1120)) {
       Column(
         modifier =
-          Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding()
+          Modifier
+            .fillMaxSize()
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .imePadding(),
       ) {
         // Minimal native top bar for background Walk Service & Server Settings
         Row(
           modifier =
-            Modifier.fillMaxWidth()
+            Modifier
+              .fillMaxWidth()
               .background(Color(0xFF0F172A))
               .padding(horizontal = 10.dp, vertical = 6.dp),
           verticalAlignment = Alignment.CenterVertically,
@@ -313,6 +366,7 @@ class MainActivity : ComponentActivity() {
             prefs.tokenSetByUser = true
             activeUrl = prefs.serverUrl
             showSettings = false
+            ensureLocalNetworkPermissionIfNeeded(activeUrl)
             webView?.loadUrl(activeUrl)
           },
         )

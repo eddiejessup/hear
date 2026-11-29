@@ -7,7 +7,9 @@ import androidx.core.content.edit
 import androidx.core.net.toUri
 import java.util.UUID
 
-class HearPrefs(context: Context) {
+class HearPrefs(
+  context: Context,
+) {
   private val prefs: SharedPreferences =
     context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
@@ -33,7 +35,12 @@ class HearPrefs(context: Context) {
     get() {
       val existing = prefs.getString(KEY_CLIENT_ID, null)?.trim()
       if (!existing.isNullOrEmpty()) return existing
-      val generated = UUID.randomUUID().toString().replace("-", "").take(12)
+      val generated =
+        UUID
+          .randomUUID()
+          .toString()
+          .replace("-", "")
+          .take(12)
       prefs.edit { putString(KEY_CLIENT_ID, generated) }
       return generated
     }
@@ -115,7 +122,10 @@ class HearPrefs(context: Context) {
       }
     }
 
-    fun isSameOrigin(candidate: Uri?, referenceUrl: String): Boolean {
+    fun isSameOrigin(
+      candidate: Uri?,
+      referenceUrl: String,
+    ): Boolean {
       if (candidate == null) return false
       val ref = normalizeUrl(referenceUrl).toUri()
       val candScheme = candidate.scheme?.lowercase() ?: return false
@@ -127,12 +137,18 @@ class HearPrefs(context: Context) {
         effectivePort(candScheme, candidate.port) == effectivePort(refScheme, ref.port)
     }
 
-    fun isSameOrigin(candidateUrl: String?, referenceUrl: String): Boolean {
+    fun isSameOrigin(
+      candidateUrl: String?,
+      referenceUrl: String,
+    ): Boolean {
       if (candidateUrl.isNullOrBlank()) return false
       return isSameOrigin(candidateUrl.toUri(), referenceUrl)
     }
 
-    private fun effectivePort(scheme: String, port: Int): Int {
+    private fun effectivePort(
+      scheme: String,
+      port: Int,
+    ): Int {
       if (port != -1) return port
       return when (scheme) {
         "https" -> 443

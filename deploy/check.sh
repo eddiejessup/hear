@@ -6,14 +6,16 @@ cd "$ROOT_DIR"
 
 export PATH="/opt/homebrew/bin:$HOME/.local/bin:$PATH"
 
-if [[ -x ".venv/bin/ruff" && -x ".venv/bin/ty" && -x ".venv/bin/deptry" ]]; then
+if [[ -x ".venv/bin/ruff" && -x ".venv/bin/ty" && -x ".venv/bin/deptry" && -x ".venv/bin/pip-audit" ]]; then
   RUFF=(".venv/bin/ruff")
   TY=(".venv/bin/ty")
   DEPTRY=(".venv/bin/deptry")
+  PIP_AUDIT=(".venv/bin/pip-audit")
 else
   RUFF=(uv run ruff)
   TY=(uv run ty)
   DEPTRY=(uv run deptry)
+  PIP_AUDIT=(uv run pip-audit)
 fi
 
 if [[ -x ".venv/bin/shellcheck" ]]; then
@@ -91,6 +93,22 @@ fi
 echo "▸ Running dependency checks (deptry)..."
 "${DEPTRY[@]}" .
 
+echo "▸ Running Python vulnerability audit (pip-audit)..."
+if [[ "${CI:-}" == "true" ]]; then
+  "${PIP_AUDIT[@]}" --local --skip-editable
+else
+  if ! PIP_AUDIT_OUT="$("${PIP_AUDIT[@]}" --local --skip-editable 2>&1)"; then
+    if echo "$PIP_AUDIT_OUT" | grep -qiE "ConnectionError|NewConnectionError|NameResolutionError|Failed to establish|SSLError|MaxRetryError|Temporary failure"; then
+      echo "⚠ pip-audit skipped (offline / network unreachable)"
+    else
+      echo "$PIP_AUDIT_OUT" >&2
+      exit 1
+    fi
+  else
+    echo "$PIP_AUDIT_OUT"
+  fi
+fi
+
 echo "▸ Running type checker (ty check)..."
 "${TY[@]}" check
 
@@ -117,10 +135,10 @@ if [[ "$ANDROID_CHANGED" -eq 1 && -x "android/gradlew" ]]; then
     export JAVA_HOME="/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home"
   fi
   if [[ -f "android/local.properties" || -n "${ANDROID_HOME:-}" || -d "$HOME/Library/Android/sdk" ]]; then
-    echo "▸ Running Android checks (lintDebug)..."
-    (cd android && ./gradlew --quiet lintDebug)
+    echo "▸ Running Android checks (ktlintCheck, lintDebug)..."
+    (cd android && ./gradlew --quiet ktlintCheck lintDebug)
   else
-    echo "⚠ Android SDK not found — skipping android/ lintDebug"
+    echo "⚠ Android SDK not found — skipping android/ checks"
   fi
 fi
 

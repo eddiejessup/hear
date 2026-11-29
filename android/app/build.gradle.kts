@@ -1,15 +1,21 @@
 plugins {
   alias(libs.plugins.android.application)
   alias(libs.plugins.compose.compiler)
+  alias(libs.plugins.ktlint)
 }
 
 android {
   namespace = "app.hear.companion"
-  compileSdk = 35
+  compileSdk {
+    version =
+      release(37) {
+        minorApiLevel = 2
+      }
+  }
   defaultConfig {
     applicationId = "app.hear.companion"
     minSdk = 29
-    targetSdk = 35
+    targetSdk = 37
     versionCode = 1
     versionName = "1.0"
   }
@@ -50,6 +56,7 @@ dependencies {
   implementation(libs.androidx.lifecycle.runtime.ktx)
   implementation(libs.androidx.lifecycle.runtime.compose)
   implementation(libs.androidx.activity.compose)
+  // Overrides older transitive fragment (< 1.3.0) flagged by ActivityResult lint check
   implementation(libs.androidx.fragment)
 
   implementation(libs.androidx.compose.ui)

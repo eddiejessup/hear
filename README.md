@@ -94,7 +94,7 @@ uv run hear
 The Android app is a thin Kotlin shell that renders your live server UI in a `WebView` (so website/backend deploys update the app immediately without rebuilding) while running a native `MediaSessionService` foreground service (`WalkService`) for reliable locked-screen GPS, `/api/ping` auto-triggering, ExoPlayer audio playback, and Pixel Buds double-tap (`nexttrack`) controls.
 
 ### Build & Sideload (USB-C)
-Requires JDK 21 and the Android SDK (`platform-tools`, `platforms/android-35`, `build-tools/35.0.0`).
+Requires JDK 21 and the Android SDK (`platform-tools`, `platforms/android-37.2`, `build-tools/37.0.0`).
 
 ```bash
 # 1. Enable USB Debugging on your phone, connect via USB-C, and verify:

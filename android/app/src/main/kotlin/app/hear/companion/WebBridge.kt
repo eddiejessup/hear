@@ -22,8 +22,7 @@ class WebBridge(
         put("profileId", prefs.profileId)
         put("isWalking", st.isWalking)
         put("playbackSpeed", prefs.playbackSpeed.toDouble())
-      }
-      .toString()
+      }.toString()
   }
 
   @JavascriptInterface
@@ -47,7 +46,11 @@ class WebBridge(
   }
 
   @JavascriptInterface
-  fun playAudio(audioUrl: String?, title: String?, subtitle: String?) {
+  fun playAudio(
+    audioUrl: String?,
+    title: String?,
+    subtitle: String?,
+  ) {
     val url = audioUrl?.trim().orEmpty()
     if (url.isEmpty()) return
     WalkService.playAudio(

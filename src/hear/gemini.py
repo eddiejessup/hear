@@ -153,7 +153,7 @@ class GeminiClient:
         url: str,
         api_key: str,
         payload: dict[str, Any],
-        timeout: float,
+        request_timeout: float,
         max_attempts: int = 3,
     ) -> httpx.Response:
         client = self._get_client()
@@ -161,7 +161,9 @@ class GeminiClient:
 
         for attempt in range(max_attempts):
             try:
-                resp = await client.post(url, headers=headers, json=payload, timeout=timeout)
+                resp = await client.post(
+                    url, headers=headers, json=payload, timeout=request_timeout
+                )
                 if resp.status_code not in _RETRYABLE_STATUS_CODES or attempt == max_attempts - 1:
                     return resp
                 logger.warning(
@@ -205,13 +207,15 @@ class GeminiClient:
         *,
         model: str,
         payload: dict[str, Any],
-        timeout: float,
+        request_timeout: float,
     ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         api_key = self.get_api_key()
         url = f"{GEMINI_API_BASE}/models/{model}:generateContent"
 
         try:
-            resp = await self._post_with_retry(url, api_key, payload, timeout=timeout)
+            resp = await self._post_with_retry(
+                url, api_key, payload, request_timeout=request_timeout
+            )
         except httpx.TransportError as exc:
             raise _GeminiRequestError(
                 http_status=502,
@@ -280,7 +284,7 @@ class GeminiClient:
         t0 = time.monotonic()
         try:
             data, candidates = await self._post_generate_content(
-                model=model, payload=payload, timeout=60.0
+                model=model, payload=payload, request_timeout=60.0
             )
         except _GeminiRequestError as err:
             await self._log_gemini_error(
@@ -362,7 +366,7 @@ class GeminiClient:
         t0 = time.monotonic()
         try:
             _, candidates = await self._post_generate_content(
-                model=tts_model, payload=payload, timeout=90.0
+                model=tts_model, payload=payload, request_timeout=90.0
             )
         except _GeminiRequestError as err:
             if err.warning_msg:

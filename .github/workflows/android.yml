@@ -29,7 +29,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Set up Java 21
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "21"
@@ -39,4 +39,4 @@ jobs:
 
       - name: Run Android lint, unit tests, and debug build
         working-directory: android
-        run: ./gradlew lintDebug testDebugUnitTest assembleDebug --no-daemon
+        run: ./gradlew ktlintCheck lintDebug testDebugUnitTest assembleDebug --no-daemon

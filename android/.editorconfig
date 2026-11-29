@@ -1,0 +1,5 @@
+[*.{kt,kts}]
+indent_size = 2
+continuation_indent_size = 2
+ktlint_function_signature_body_expression_wrapping = default
+ktlint_function_naming_ignore_when_annotated_with = Composable
