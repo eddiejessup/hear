@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 import os
 import time
 from collections.abc import AsyncGenerator
@@ -34,6 +33,7 @@ from hear.logging_utils import (
     EventLogger,
     bind_event_context,
     configure_logging,
+    get_logger,
     set_event_session_id,
 )
 from hear.models.api import (
@@ -66,7 +66,7 @@ from hear.session import (
     sanitize_profile_id,
 )
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 @dataclass(frozen=True)
@@ -401,15 +401,15 @@ def create_app(
             try:
                 await c.geo.close()
             except Exception as exc:  # noqa: BLE001
-                logger.warning("Failed to close GeoService during shutdown: %s", exc)
+                logger.warning("shutdown_close_failed", component="geo", error=str(exc))
             try:
                 await c.gemini.close()
             except Exception as exc:  # noqa: BLE001
-                logger.warning("Failed to close GeminiClient during shutdown: %s", exc)
+                logger.warning("shutdown_close_failed", component="gemini", error=str(exc))
             try:
                 await asyncio.to_thread(c.db.close)
             except Exception as exc:  # noqa: BLE001
-                logger.warning("Failed to close HearDB during shutdown: %s", exc)
+                logger.warning("shutdown_close_failed", component="db", error=str(exc))
 
     app = FastAPI(title="Hear — Historical Walking Companion", lifespan=lifespan)
     app.state.container = c
@@ -579,6 +579,12 @@ def create_app(
             if lat is None or lon is None:
                 raise HTTPException(status_code=400, detail="No GPS coordinates available yet.")
 
+            logger.debug(
+                "narration_started",
+                reason=req.reason,
+                lat=round(lat, 5),
+                lon=round(lon, 5),
+            )
             geo = await c.geo.reverse_geocode(lat, lon)
             msg_record = await session.execute_narration_turn(
                 config=cfg,
@@ -604,6 +610,11 @@ def create_app(
         async with _acquire_generation_turn(session):
             cfg = await asyncio.to_thread(c.config_manager.get, identity.profile_id)
             lat, lon, _ = session.resolve_coords(req.lat, req.lon, device_id=identity.device_id)
+            logger.debug(
+                "chat_started",
+                chars=len(cleaned_message),
+                has_coords=lat is not None and lon is not None,
+            )
 
             short_label: str | None = None
             if lat is not None and lon is not None:
@@ -760,5 +771,6 @@ def main() -> None:
         host=host,
         port=port,
         reload=reload_enabled,
+        access_log=False,
         factory=True,
     )

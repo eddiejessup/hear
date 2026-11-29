@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import importlib.resources
-import logging
 import sqlite3
 import threading
 from pathlib import Path
@@ -10,9 +9,10 @@ import yaml
 from pydantic import ValidationError
 
 from hear.db import HearDB
+from hear.logging_utils import get_logger
 from hear.models.config import AppConfig
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 def _load_bundled_default_config() -> AppConfig:
@@ -26,7 +26,7 @@ def _load_bundled_default_config() -> AppConfig:
         loaded = yaml.safe_load(raw)
         return AppConfig.model_validate(loaded) if isinstance(loaded, dict) else AppConfig()
     except (OSError, FileNotFoundError, yaml.YAMLError, ValidationError) as exc:
-        logger.warning("Failed to load bundled default_config.yaml: %s", exc)
+        logger.warning("default_config_load_failed", error=str(exc))
         return AppConfig()
 
 
@@ -68,9 +68,7 @@ class ConfigManager:
             file_mtime = self._safe_mtime()
             if file_mtime == 0.0 and not self.path.exists():
                 if self._cache is None:
-                    logger.warning(
-                        "config.yaml not found at %s; using empty AppConfig defaults", self.path
-                    )
+                    logger.warning("config_file_missing", path=str(self.path))
                     self._cache = AppConfig()
                 return self._cache
 
@@ -78,7 +76,7 @@ class ConfigManager:
                 if file_mtime != self._mtime or self._cache is None:
                     self._cache, self._mtime = self._load_file_config()
             except (OSError, yaml.YAMLError, ValidationError) as exc:
-                logger.warning("Failed to reload config.yaml, keeping previous default: %s", exc)
+                logger.warning("config_reload_failed", path=str(self.path), error=str(exc))
                 if self._cache is None:
                     self._cache = AppConfig()
             return self._cache
@@ -92,9 +90,9 @@ class ConfigManager:
                     return custom, True
             except (ValidationError, OSError, sqlite3.Error) as exc:
                 logger.warning(
-                    "Failed to load custom config for profile '%s', falling back to default: %s",
-                    profile_id,
-                    exc,
+                    "profile_config_load_failed",
+                    profile_id=profile_id,
+                    error=str(exc),
                 )
         return self.get_default(), False
 

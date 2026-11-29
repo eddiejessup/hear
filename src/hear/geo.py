@@ -7,12 +7,13 @@ from dataclasses import dataclass
 import httpx
 
 from hear.http_client import ManagedAsyncClient
-from hear.logging_utils import EventLogger
+from hear.logging_utils import EventLogger, get_logger
 from hear.models.events import BackendEventType, EventLevel
 from hear.models.geo import GeoContext
 
 _USER_AGENT = "HearWalkingCompanion/0.1 (personal-history-agent)"
 _NOMINATIM_FAILURE_BACKOFF_SECONDS = 15.0
+logger = get_logger(__name__)
 
 
 def haversine_meters(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -133,6 +134,7 @@ class GeoService:
         ok = False
 
         if time.time() < self._nominatim_backoff_until:
+            logger.debug("geo_nominatim_backoff_skipped")
             return short_label, full_address, road, neighborhood, city, False
 
         client = self._get_client()

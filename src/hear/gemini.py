@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
-import logging
 import re
 import shutil
 import subprocess
@@ -19,11 +18,11 @@ from fastapi import HTTPException
 
 from hear.auth import EnvReader
 from hear.http_client import ManagedAsyncClient
-from hear.logging_utils import EventLogger
+from hear.logging_utils import EventLogger, get_logger
 from hear.models.events import BackendEventType, EventLevel
 from hear.models.gemini import GeminiContent, GeminiTextResult, GeminiUsage, GroundingSource
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
 MAX_AUDIO_FILES = 25
@@ -50,13 +49,13 @@ def prune_old_audio_files(audio_dir: Path, max_files: int = MAX_AUDIO_FILES) -> 
             stale.unlink(missing_ok=True)
         if stale_files:
             logger.debug(
-                "Pruned %d stale audio file(s) from %s (%d remaining).",
-                len(stale_files),
-                audio_dir,
-                max_files,
+                "audio_pruned",
+                pruned_count=len(stale_files),
+                audio_dir=str(audio_dir),
+                remaining=max_files,
             )
     except OSError as exc:
-        logger.warning("Failed to prune old audio files: %s", exc)
+        logger.warning("audio_prune_failed", audio_dir=str(audio_dir), error=str(exc))
 
 
 @dataclass(frozen=True)
@@ -95,12 +94,12 @@ def _encode_tts_audio_with_meta(
     if ffmpeg_bin is None:
         fallback_reason = "ffmpeg_not_found"
         logger.debug(
-            "TTS audio encoder selected route=wav_fallback reason=%s "
-            "is_wav=%s raw_bytes=%d rate=%d",
-            fallback_reason,
-            is_wav,
-            len(raw_bytes),
-            sample_rate,
+            "tts_audio_encoder_selected",
+            route="wav_fallback",
+            reason=fallback_reason,
+            is_wav=is_wav,
+            raw_bytes=len(raw_bytes),
+            rate=sample_rate,
         )
     else:
         input_format = "wav" if is_wav else "s16le"
@@ -137,13 +136,13 @@ def _encode_tts_audio_with_meta(
             "pipe:1",
         ]
         logger.debug(
-            "TTS audio encoding started route=ffmpeg_ogg is_wav=%s input_format=%s "
-            "raw_bytes=%d rate=%d bitrate=%s",
-            is_wav,
-            input_format,
-            len(raw_bytes),
-            sample_rate,
-            _FFMPEG_OPUS_BITRATE,
+            "tts_audio_encoding_started",
+            route="ffmpeg_ogg",
+            is_wav=is_wav,
+            input_format=input_format,
+            raw_bytes=len(raw_bytes),
+            rate=sample_rate,
+            bitrate=_FFMPEG_OPUS_BITRATE,
         )
         try:
             res = subprocess.run(
@@ -156,16 +155,16 @@ def _encode_tts_audio_with_meta(
             if res.stdout:
                 encode_ms = int((time.monotonic() - t0) * 1000)
                 logger.info(
-                    "TTS audio encoded route=ffmpeg_ogg is_wav=%s raw_bytes=%d "
-                    "encoded_bytes=%d encode_ms=%d",
-                    is_wav,
-                    len(raw_bytes),
-                    len(res.stdout),
-                    encode_ms,
+                    "tts_audio_encoded",
+                    route="ffmpeg_ogg",
+                    is_wav=is_wav,
+                    raw_bytes=len(raw_bytes),
+                    encoded_bytes=len(res.stdout),
+                    encode_ms=encode_ms,
                 )
                 return res.stdout, ".ogg", "ffmpeg_ogg", is_wav, encode_ms
             fallback_reason = "ffmpeg_empty_output"
-            logger.warning("ffmpeg returned empty Ogg Opus output; falling back to WAV.")
+            logger.warning("tts_ffmpeg_empty_output", fallback="wav")
         except (subprocess.SubprocessError, OSError) as exc:
             fallback_reason = type(exc).__name__
             stderr = getattr(exc, "stderr", b"")
@@ -175,9 +174,10 @@ def _encode_tts_audio_with_meta(
                 else str(stderr or "")
             )
             logger.warning(
-                "ffmpeg Ogg Opus encoding failed (%s%s); falling back to WAV.",
-                exc,
-                f": {err_detail}" if err_detail else "",
+                "tts_ffmpeg_failed",
+                error=str(exc),
+                detail=err_detail or None,
+                fallback="wav",
             )
 
     wav_bytes = pcm_to_wav_bytes(
@@ -186,12 +186,12 @@ def _encode_tts_audio_with_meta(
     encode_ms = int((time.monotonic() - t0) * 1000)
     route = f"wav_passthrough({fallback_reason})" if is_wav else f"wav_wrap({fallback_reason})"
     logger.info(
-        "TTS audio encoded route=%s is_wav=%s raw_bytes=%d encoded_bytes=%d encode_ms=%d",
-        route,
-        is_wav,
-        len(raw_bytes),
-        len(wav_bytes),
-        encode_ms,
+        "tts_audio_encoded",
+        route=route,
+        is_wav=is_wav,
+        raw_bytes=len(raw_bytes),
+        encoded_bytes=len(wav_bytes),
+        encode_ms=encode_ms,
     )
     return wav_bytes, ".wav", route, is_wav, encode_ms
 
@@ -337,19 +337,20 @@ class GeminiClient:
                 if resp.status_code not in _RETRYABLE_STATUS_CODES or attempt == max_attempts - 1:
                     return resp
                 logger.warning(
-                    "Gemini returned %d (attempt %d/%d), retrying...",
-                    resp.status_code,
-                    attempt + 1,
-                    max_attempts,
+                    "gemini_request_retrying",
+                    status_code=resp.status_code,
+                    attempt=attempt + 1,
+                    max_attempts=max_attempts,
                 )
             except httpx.TransportError as exc:
                 if attempt == max_attempts - 1:
                     raise
                 logger.warning(
-                    "Gemini transport error %s (attempt %d/%d), retrying...",
-                    exc,
-                    attempt + 1,
-                    max_attempts,
+                    "gemini_transport_retrying",
+                    error=str(exc),
+                    error_type=type(exc).__name__,
+                    attempt=attempt + 1,
+                    max_attempts=max_attempts,
                 )
             await asyncio.sleep(0.8 * (2**attempt))
 
@@ -452,6 +453,14 @@ class GeminiClient:
             payload["tools"] = [{"google_search": {}}]
 
         t0 = time.monotonic()
+        logger.debug(
+            "gemini_text_started",
+            model=model,
+            thinking=thinking_level or "default",
+            search=enable_google_search,
+            turns=len(contents),
+            system_chars=len(system_prompt),
+        )
         try:
             data, candidates = await self._post_generate_content(
                 model=model, payload=payload, request_timeout=60.0
@@ -499,11 +508,37 @@ class GeminiClient:
                 title = str(web.get("title") or uri)
                 sources.append(GroundingSource(title=title, uri=uri))
 
+        usage = _parse_usage_metadata(data)
+        capped_sources = sources[:6]
+        token_fields = (
+            {
+                k: v
+                for k, v in (
+                    ("prompt_tokens", usage.prompt_tokens),
+                    ("output_tokens", usage.output_tokens),
+                    ("thought_tokens", usage.thought_tokens),
+                )
+                if v is not None
+            }
+            if usage
+            else {}
+        )
+        logger.debug(
+            "gemini_text_received",
+            model=model,
+            latency_ms=int((time.monotonic() - t0) * 1000),
+            words=len(full_text.split()),
+            chars=len(full_text),
+            sources=len(capped_sources),
+            queries=len(search_queries),
+            **token_fields,
+        )
+
         return GeminiTextResult(
             text=full_text,
             search_queries=search_queries,
-            sources=sources[:6],
-            usage=_parse_usage_metadata(data),
+            sources=capped_sources,
+            usage=usage,
         )
 
     async def generate_tts(
@@ -534,13 +569,20 @@ class GeminiClient:
         }
 
         t0 = time.monotonic()
+        logger.debug(
+            "gemini_tts_started",
+            model=tts_model,
+            voice=voice_name,
+            chars=len(clean_text),
+            has_style=bool(style_prompt.strip()),
+        )
         try:
             _, candidates = await self._post_generate_content(
                 model=tts_model, payload=payload, request_timeout=90.0
             )
         except _GeminiRequestError as err:
             if err.warning_msg:
-                logger.warning("[TTS Warning] %s", err.warning_msg)
+                logger.warning("tts_request_warning", model=tts_model, detail=err.warning_msg)
             await self._log_gemini_error(
                 event_type=BackendEventType.GEMINI_TTS_ERROR,
                 level=EventLevel.WARN,
@@ -550,6 +592,11 @@ class GeminiClient:
             )
             return None
         tts_api_latency_ms = int((time.monotonic() - t0) * 1000)
+        logger.debug(
+            "gemini_tts_received",
+            model=tts_model,
+            latency_ms=tts_api_latency_ms,
+        )
 
         parts = (candidates[0].get("content") or {}).get("parts") or []
         for part in parts:
@@ -593,7 +640,7 @@ class GeminiClient:
                     )
                     return encoded.audio_url
                 except (ValueError, TypeError, OSError, wave.Error) as exc:
-                    logger.warning("[TTS Warning] %s audio decode/write failed: %s", tts_model, exc)
+                    logger.warning("tts_decode_write_failed", model=tts_model, error=str(exc))
                     await self._log_gemini_error(
                         event_type=BackendEventType.GEMINI_TTS_ERROR,
                         level=EventLevel.WARN,

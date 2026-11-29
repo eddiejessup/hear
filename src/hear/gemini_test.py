@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
+import structlog.testing
 from fastapi import HTTPException
 
 from hear.db import HearDB
@@ -40,27 +41,26 @@ def test_prune_old_audio_files(tmp_path: Path) -> None:
     assert remaining == ["clip_2.wav", "clip_3.ogg", "clip_4.wav"]
 
 
-def test_encode_tts_audio_ffmpeg_and_fallback(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
+def test_encode_tts_audio_ffmpeg_and_fallback(tmp_path: Path) -> None:
     pcm = b"\x01\x02" * 50
 
     with (
-        caplog.at_level("DEBUG", logger="hear.gemini"),
+        structlog.testing.capture_logs() as cap,
         patch("hear.gemini.shutil.which", return_value=None),
     ):
         wav_bytes, ext = encode_tts_audio(pcm, sample_rate=24000)
     assert ext == ".wav"
     assert wav_bytes.startswith(b"RIFF")
     assert any(
-        "route=wav_fallback" in rec.message and "is_wav=False" in rec.message
-        for rec in caplog.records
+        entry.get("event") == "tts_audio_encoder_selected"
+        and entry.get("route") == "wav_fallback"
+        and entry.get("is_wav") is False
+        for entry in cap
     )
 
-    caplog.clear()
     fake_proc = subprocess.CompletedProcess(args=["ffmpeg"], returncode=0, stdout=b"OggS\x00fake")
     with (
-        caplog.at_level("DEBUG", logger="hear.gemini"),
+        structlog.testing.capture_logs() as cap,
         patch("hear.gemini.shutil.which", return_value="/usr/bin/ffmpeg"),
         patch("hear.gemini.subprocess.run", return_value=fake_proc) as mock_run,
     ):
@@ -72,13 +72,15 @@ def test_encode_tts_audio_ffmpeg_and_fallback(
     assert "-f" in cmd
     assert "s16le" in cmd
     assert any(
-        "route=ffmpeg_ogg" in rec.message and "encode_ms=" in rec.message for rec in caplog.records
+        entry.get("event") == "tts_audio_encoded"
+        and entry.get("route") == "ffmpeg_ogg"
+        and isinstance(entry.get("encode_ms"), int)
+        for entry in cap
     )
 
     # Existing RIFF input uses -f wav when ffmpeg is available, and falls back on error
-    caplog.clear()
     with (
-        caplog.at_level("DEBUG", logger="hear.gemini"),
+        structlog.testing.capture_logs() as cap,
         patch("hear.gemini.shutil.which", return_value="/usr/bin/ffmpeg"),
         patch(
             "hear.gemini.subprocess.run",
@@ -92,7 +94,10 @@ def test_encode_tts_audio_ffmpeg_and_fallback(
     assert "-f" in err_cmd
     assert "wav" in err_cmd
     assert any(
-        "is_wav=True" in rec.message and "wav_passthrough" in rec.message for rec in caplog.records
+        entry.get("event") == "tts_audio_encoded"
+        and entry.get("is_wav") is True
+        and str(entry.get("route", "")).startswith("wav_passthrough(")
+        for entry in cap
     )
 
     # End-to-end generate_tts writes .ogg, returns /api/audio/*.ogg, and emits GEMINI_TTS_COMPLETED
@@ -419,3 +424,80 @@ def test_event_logger_contextvar_correlation_and_malformed_text_json(
     assert len(events) == 1
     assert events[0]["event_type"] == BackendEventType.GEMINI_TEXT_ERROR
     assert events[0]["device_id"] == "dev1"
+
+
+def test_gemini_generation_debug_progress_logs(tmp_path: Path) -> None:
+    pcm = b"\x01\x02" * 20
+    b64_pcm = base64.b64encode(pcm).decode("ascii")
+    text_resp = httpx.Response(
+        200,
+        json={
+            "candidates": [
+                {
+                    "content": {"parts": [{"text": "Kilburn Grange Park history."}]},
+                    "groundingMetadata": {"webSearchQueries": ["Kilburn Grange"]},
+                }
+            ],
+            "usageMetadata": {
+                "promptTokenCount": 100,
+                "candidatesTokenCount": 25,
+                "thoughtsTokenCount": 40,
+            },
+        },
+    )
+    tts_resp = httpx.Response(
+        200,
+        json={
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {"inlineData": {"data": b64_pcm, "mimeType": "audio/pcm;rate=24000"}}
+                        ]
+                    }
+                }
+            ]
+        },
+    )
+    mock_http = AsyncMock(spec=httpx.AsyncClient)
+    mock_http.post.side_effect = [text_resp, tts_resp]
+    gemini = GeminiClient(audio_dir=tmp_path, api_key="fake-key", http_client=mock_http)
+
+    with (
+        structlog.testing.capture_logs() as cap,
+        patch("hear.gemini.shutil.which", return_value=None),
+    ):
+        result = asyncio.run(
+            gemini.generate_text(
+                contents=[GeminiContent(role="user", parts=[GeminiPart(text="Tell me")])],
+                system_prompt="System",
+                model="gemini-4-hydrogen",
+                thinking_level="medium",
+            )
+        )
+        audio_url = asyncio.run(gemini.generate_tts(result.text))
+
+    assert audio_url is not None
+    assert any(
+        entry.get("event") == "gemini_text_started"
+        and entry.get("model") == "gemini-4-hydrogen"
+        and entry.get("thinking") == "medium"
+        for entry in cap
+    )
+    assert any(
+        entry.get("event") == "gemini_text_received"
+        and entry.get("model") == "gemini-4-hydrogen"
+        and entry.get("thought_tokens") == 40
+        and entry.get("queries") == 1
+        for entry in cap
+    )
+    assert any(
+        entry.get("event") == "gemini_tts_started" and entry.get("model") == "gemini-3.8-flash-tts"
+        for entry in cap
+    )
+    assert any(
+        entry.get("event") == "gemini_tts_received"
+        and entry.get("model") == "gemini-3.8-flash-tts"
+        and isinstance(entry.get("latency_ms"), int)
+        for entry in cap
+    )

@@ -1,24 +1,42 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import os
 import sys
 import time
 from collections.abc import Generator
 from contextlib import contextmanager
-from contextvars import ContextVar
-from datetime import UTC, datetime
-from typing import Any
+from typing import Any, TextIO
+
+import structlog
+from structlog.types import EventDict, Processor
 
 from hear.db import HearDB
 from hear.models.events import BackendEventType, EventLevel, EventSource
 
-_ctx_owner_id: ContextVar[str | None] = ContextVar("hear_owner_id", default=None)
-_ctx_profile_id: ContextVar[str | None] = ContextVar("hear_profile_id", default=None)
-_ctx_device_id: ContextVar[str | None] = ContextVar("hear_device_id", default=None)
-_ctx_session_id: ContextVar[str | None] = ContextVar("hear_session_id", default=None)
+_CONTEXT_KEYS = ("owner_id", "profile_id", "device_id", "session_id")
+
+_EVENT_LEVEL_TO_PY = {
+    EventLevel.DEBUG: logging.DEBUG,
+    EventLevel.INFO: logging.INFO,
+    EventLevel.WARN: logging.WARNING,
+    EventLevel.ERROR: logging.ERROR,
+}
+
+_LEVEL_NAME_TO_SEVERITY = {
+    "DEBUG": "DEBUG",
+    "INFO": "INFO",
+    "WARN": "WARNING",
+    "WARNING": "WARNING",
+    "ERROR": "ERROR",
+    "CRITICAL": "CRITICAL",
+}
+
+
+def get_logger(name: str | None = None) -> structlog.stdlib.BoundLogger:
+    """Return a structlog stdlib-bound logger."""
+    return structlog.stdlib.get_logger(name)
 
 
 @contextmanager
@@ -29,61 +47,40 @@ def bind_event_context(
     device_id: str | None = None,
     session_id: str | None = None,
 ) -> Generator[None]:
-    """Bind request/session correlation IDs for nested EventLogger calls."""
-    tok_owner = _ctx_owner_id.set(owner_id)
-    tok_profile = _ctx_profile_id.set(profile_id)
-    tok_device = _ctx_device_id.set(device_id)
-    tok_session = _ctx_session_id.set(session_id)
+    """Bind request/session correlation IDs for nested structlog and EventLogger calls."""
+    current = structlog.contextvars.get_contextvars()
+    previous = {key: current[key] for key in _CONTEXT_KEYS if key in current}
+
+    updates = {
+        "owner_id": owner_id,
+        "profile_id": profile_id,
+        "device_id": device_id,
+        "session_id": session_id,
+    }
+    to_bind = {k: v for k, v in updates.items() if v is not None}
+    to_unbind = [k for k, v in updates.items() if v is None and k in current]
+    if to_unbind:
+        structlog.contextvars.unbind_contextvars(*to_unbind)
+    if to_bind:
+        structlog.contextvars.bind_contextvars(**to_bind)
+
     try:
         yield
     finally:
-        _ctx_owner_id.reset(tok_owner)
-        _ctx_profile_id.reset(tok_profile)
-        _ctx_device_id.reset(tok_device)
-        _ctx_session_id.reset(tok_session)
+        active_now = structlog.contextvars.get_contextvars()
+        keys_to_clear = [k for k in _CONTEXT_KEYS if k in active_now]
+        if keys_to_clear:
+            structlog.contextvars.unbind_contextvars(*keys_to_clear)
+        if previous:
+            structlog.contextvars.bind_contextvars(**previous)
 
 
 def set_event_session_id(session_id: str | None) -> None:
     """Update the active request's correlated session_id inside a bound context."""
-    _ctx_session_id.set(session_id)
-
-
-_LEVEL_TO_SEVERITY = {
-    logging.DEBUG: "DEBUG",
-    logging.INFO: "INFO",
-    logging.WARNING: "WARNING",
-    logging.ERROR: "ERROR",
-    logging.CRITICAL: "CRITICAL",
-}
-
-_EVENT_LEVEL_TO_PY = {
-    EventLevel.DEBUG: logging.DEBUG,
-    EventLevel.INFO: logging.INFO,
-    EventLevel.WARN: logging.WARNING,
-    EventLevel.ERROR: logging.ERROR,
-}
-
-
-class CloudJsonFormatter(logging.Formatter):
-    """Formats logs as single-line JSON compatible with Google Cloud Logging."""
-
-    def format(self, record: logging.LogRecord) -> str:
-        entry: dict[str, Any] = {
-            "timestamp": datetime.fromtimestamp(record.created, tz=UTC).isoformat(),
-            "severity": _LEVEL_TO_SEVERITY.get(record.levelno, "INFO"),
-            "logger": record.name,
-            "message": record.getMessage(),
-        }
-        for attr in ("event_type", "owner_id", "profile_id", "device_id", "session_id"):
-            val = getattr(record, attr, None)
-            if val:
-                entry[attr] = val
-        payload = getattr(record, "payload", None)
-        if isinstance(payload, dict) and payload:
-            entry["payload"] = payload
-        if record.exc_info:
-            entry["exc_info"] = self.formatException(record.exc_info)
-        return json.dumps(entry, default=str)
+    if session_id is None:
+        structlog.contextvars.unbind_contextvars("session_id")
+    else:
+        structlog.contextvars.bind_contextvars(session_id=session_id)
 
 
 def _resolve_log_level(level: int | str | None) -> int:
@@ -93,23 +90,151 @@ def _resolve_log_level(level: int | str | None) -> int:
     return logging.getLevelNamesMapping().get(raw, logging.INFO)
 
 
-def configure_logging(level: int | str | None = None) -> None:
-    """Configure the 'hear' logger hierarchy to emit structured JSON to stdout."""
+def _stream_is_tty(stream: TextIO) -> bool:
+    isatty = getattr(stream, "isatty", None)
+    return bool(isatty()) if callable(isatty) else False
+
+
+def _resolve_log_format(log_format: str | None, stream: TextIO) -> str:
+    raw = (
+        (log_format if log_format is not None else os.environ.get("HEAR_LOG_FORMAT", "auto"))
+        .strip()
+        .lower()
+    )
+    if raw in {"json", "cloud"}:
+        return "json"
+    if raw in {"cli", "console", "pretty"}:
+        return "cli"
+    if os.environ.get("K_SERVICE"):
+        return "json"
+    return "cli" if _stream_is_tty(stream) else "json"
+
+
+def _should_use_color(stream: TextIO) -> bool:
+    if os.environ.get("NO_COLOR") or os.environ.get("TERM") == "dumb":
+        return False
+    return _stream_is_tty(stream)
+
+
+def _adapt_cli_event(_logger: Any, _method_name: str, event_dict: EventDict) -> EventDict:
+    logger_name = event_dict.get("logger")
+    if isinstance(logger_name, str) and logger_name.startswith("hear."):
+        event_dict["logger"] = logger_name.removeprefix("hear.")
+    if event_dict.get("profile_id") or event_dict.get("device_id"):
+        event_dict.pop("owner_id", None)
+    return event_dict
+
+
+def _adapt_cloud_logging(_logger: Any, _method_name: str, event_dict: EventDict) -> EventDict:
+    level = str(event_dict.pop("level", "info")).upper()
+    event_dict["severity"] = _LEVEL_NAME_TO_SEVERITY.get(level, level)
+    message = str(event_dict.pop("event", ""))
+    exc_text = event_dict.pop("exception", None)
+    if exc_text:
+        message = f"{message}\n{exc_text}" if message else str(exc_text)
+    event_dict["message"] = message
+    return event_dict
+
+
+def _build_shared_processors(*, fmt_mode: str) -> list[Processor]:
+    return [
+        structlog.contextvars.merge_contextvars,
+        structlog.stdlib.add_log_level,
+        structlog.stdlib.add_logger_name,
+        structlog.stdlib.PositionalArgumentsFormatter(),
+        structlog.processors.TimeStamper(
+            fmt="iso" if fmt_mode == "json" else "%H:%M:%S",
+            utc=(fmt_mode == "json"),
+            key="timestamp",
+        ),
+        structlog.processors.StackInfoRenderer(),
+    ]
+
+
+def _configure_structlog_pipeline(shared_processors: list[Processor]) -> None:
+    structlog.configure(
+        processors=[
+            *shared_processors,
+            structlog.stdlib.ProcessorFormatter.wrap_for_formatter,
+        ],
+        logger_factory=structlog.stdlib.LoggerFactory(),
+        wrapper_class=structlog.stdlib.BoundLogger,
+        cache_logger_on_first_use=False,
+    )
+
+
+def configure_logging(
+    level: int | str | None = None,
+    *,
+    log_format: str | None = None,
+    stream: TextIO | None = None,
+) -> None:
+    """Configure structlog and stdlib loggers for CLI or Google Cloud Logging JSON output."""
+    target_stream = stream if stream is not None else sys.stdout
+    fmt_mode = _resolve_log_format(log_format, target_stream)
+    shared_processors = _build_shared_processors(fmt_mode=fmt_mode)
+    _configure_structlog_pipeline(shared_processors)
+
+    if fmt_mode == "json":
+        renderer_processors: list[Processor] = [
+            structlog.stdlib.ProcessorFormatter.remove_processors_meta,
+            structlog.processors.format_exc_info,
+            _adapt_cloud_logging,
+            structlog.processors.JSONRenderer(default=str),
+        ]
+    else:
+        use_color = _should_use_color(target_stream)
+        exc_formatter = (
+            structlog.dev.default_exception_formatter
+            if use_color
+            else structlog.dev.plain_traceback
+        )
+        renderer_processors = [
+            structlog.stdlib.ProcessorFormatter.remove_processors_meta,
+            _adapt_cli_event,
+            structlog.dev.ConsoleRenderer(
+                colors=use_color,
+                force_colors=use_color,
+                pad_event_to=28,
+                sort_keys=False,
+                exception_formatter=exc_formatter,
+            ),
+        ]
+
+    formatter = structlog.stdlib.ProcessorFormatter(
+        foreign_pre_chain=shared_processors,
+        processors=renderer_processors,
+    )
+    handler = logging.StreamHandler(target_stream)
+    handler.setFormatter(formatter)
+
     hear_logger = logging.getLogger("hear")
     hear_logger.setLevel(_resolve_log_level(level))
-    if not any(isinstance(h.formatter, CloudJsonFormatter) for h in hear_logger.handlers):
-        handler = logging.StreamHandler(sys.stdout)
-        handler.setFormatter(CloudJsonFormatter())
-        hear_logger.handlers = [handler]
+    hear_logger.handlers = [handler]
     hear_logger.propagate = False
+
+    for uvicorn_name in ("uvicorn", "uvicorn.error"):
+        uv_logger = logging.getLogger(uvicorn_name)
+        uv_logger.setLevel(logging.INFO)
+        uv_logger.handlers = [handler]
+        uv_logger.propagate = False
+
+    access_logger = logging.getLogger("uvicorn.access")
+    access_logger.handlers = []
+    access_logger.setLevel(logging.WARNING)
+    access_logger.propagate = False
+
+
+# Ensure structlog uses stdlib LoggerFactory even before create_app() runs (e.g. tests).
+_configure_structlog_pipeline(_build_shared_processors(fmt_mode="cli"))
 
 
 class EventLogger:
-    """Emits structured backend logs and optionally persists them to an injected HearDB."""
+    """Emits structured backend logs via structlog and optionally persists them to HearDB."""
 
     def __init__(self, store: HearDB | None = None, logger_name: str = "hear.events") -> None:
         self._store = store
-        self._logger = logging.getLogger(logger_name)
+        self._logger = get_logger(logger_name)
 
     def _emit(
         self,
@@ -122,23 +247,24 @@ class EventLogger:
         device_id: str | None,
         payload: dict[str, Any],
     ) -> tuple[str | None, str | None, str | None, str | None]:
-        resolved_session_id = session_id if session_id is not None else _ctx_session_id.get()
-        resolved_owner_id = owner_id if owner_id is not None else _ctx_owner_id.get()
-        resolved_profile_id = profile_id if profile_id is not None else _ctx_profile_id.get()
-        resolved_device_id = device_id if device_id is not None else _ctx_device_id.get()
+        ctx = structlog.contextvars.get_contextvars()
+        resolved_session_id = session_id if session_id is not None else ctx.get("session_id")
+        resolved_owner_id = owner_id if owner_id is not None else ctx.get("owner_id")
+        resolved_profile_id = profile_id if profile_id is not None else ctx.get("profile_id")
+        resolved_device_id = device_id if device_id is not None else ctx.get("device_id")
+
+        log_fields: dict[str, Any] = dict(payload)
+        if session_id is not None:
+            log_fields["session_id"] = session_id
+        if owner_id is not None:
+            log_fields["owner_id"] = owner_id
+        if profile_id is not None:
+            log_fields["profile_id"] = profile_id
+        if device_id is not None:
+            log_fields["device_id"] = device_id
+
         py_level = _EVENT_LEVEL_TO_PY.get(level, logging.INFO)
-        self._logger.log(
-            py_level,
-            str(event_type),
-            extra={
-                "event_type": str(event_type),
-                "session_id": resolved_session_id,
-                "owner_id": resolved_owner_id,
-                "profile_id": resolved_profile_id,
-                "device_id": resolved_device_id,
-                "payload": payload,
-            },
-        )
+        self._logger.log(py_level, str(event_type), **log_fields)
         return resolved_session_id, resolved_owner_id, resolved_profile_id, resolved_device_id
 
     def log(
@@ -178,7 +304,11 @@ class EventLogger:
                     ts=time.time(),
                 )
             except Exception as exc:  # noqa: BLE001
-                self._logger.warning("Failed to persist event %s to SQLite: %s", event_type, exc)
+                self._logger.warning(
+                    "event_persist_failed",
+                    event_type=str(event_type),
+                    error=str(exc),
+                )
 
     async def log_async(
         self,
@@ -218,4 +348,8 @@ class EventLogger:
                     ts=time.time(),
                 )
             except Exception as exc:  # noqa: BLE001
-                self._logger.warning("Failed to persist event %s to SQLite: %s", event_type, exc)
+                self._logger.warning(
+                    "event_persist_failed",
+                    event_type=str(event_type),
+                    error=str(exc),
+                )

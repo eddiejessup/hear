@@ -34,7 +34,7 @@ hear/
         ├── gemini.py        # Gemini 4 generateContent (with Google Search) & TTS client
         ├── geo.py           # Haversine distance, compass bearings & Nominatim reverse geocoding
         ├── http_client.py   # Shared lazy httpx.AsyncClient ownership wrapper
-        ├── logging_utils.py # Structured JSON logging & EventLogger with ContextVar correlation
+        ├── logging_utils.py # structlog configuration (Cloud JSON / local CLI) & EventLogger persistence
         ├── paths.py         # Project paths & directory initialization
         ├── session.py       # WalkSession state machine, per-device playback/auto state & trigger heuristics
         ├── *_test.py        # Co-located pytest unit tests alongside each module

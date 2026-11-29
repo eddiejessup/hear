@@ -20,7 +20,7 @@ from hear.db import (
     format_user_chat_prompt,
 )
 from hear.geo import compass_bearing_label, haversine_meters
-from hear.logging_utils import EventLogger, bind_event_context
+from hear.logging_utils import EventLogger, bind_event_context, get_logger
 from hear.models.config import AppConfig, LensConfig
 from hear.models.events import BackendEventType
 from hear.models.gemini import GeminiContent, GeminiPart, GeminiTextResult
@@ -51,6 +51,7 @@ _LENS_HEADER_RE = re.compile(
 )
 _OWNER_PROFILE_PREFIX = "profile:"
 _OWNER_ANON_PREFIX = "anon:"
+logger = get_logger(__name__)
 
 
 class SessionBusyError(Exception):
@@ -723,10 +724,20 @@ class WalkSession:
     ) -> AssistantMessage:
         candidate_lenses = self.sample_lenses(config)
         chosen_lens = candidate_lenses[0]
+        logger.debug(
+            "narration_lenses_sampled",
+            candidates=[lens.id for lens in candidate_lenses],
+            location=geo.short_label,
+        )
 
         def _extract_lens(raw_text: str) -> str:
             nonlocal chosen_lens
             chosen_lens, cleaned = self.parse_chosen_lens(raw_text, candidate_lenses)
+            logger.debug(
+                "narration_lens_selected",
+                lens=chosen_lens.id,
+                words=len(cleaned.split()),
+            )
             return cleaned
 
         location_prompt = self.build_narration_prompt(
@@ -938,6 +949,12 @@ class SessionManager:
                 walk_session = self._store_session(
                     owner_id,
                     self._build_session(owner_id, profile_id=profile_id, persisted=persisted),
+                )
+                logger.debug(
+                    "session_initialized",
+                    source="db" if persisted is not None else "new",
+                    session_id=walk_session.session_id,
+                    history_turns=len(walk_session.gemini_contents),
                 )
         walk_session.last_active_at = time.time()
         return walk_session
