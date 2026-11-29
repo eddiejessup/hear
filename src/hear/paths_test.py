@@ -41,3 +41,25 @@ def test_app_paths_empty_data_dir_env_reader_and_ensure_dirs(tmp_path: Path) -> 
         env=EnvReader(environ={"HEAR_DATA_DIR": str(env_data)}),
     )
     assert paths_from_env.data_dir == env_data
+
+
+def test_config_path_resolution_env_and_cwd_fallback(tmp_path: Path, monkeypatch) -> None:
+    root = (tmp_path / "site_packages_root").resolve()
+    root.mkdir()
+    cwd_dir = (tmp_path / "workdir").resolve()
+    cwd_dir.mkdir()
+    cwd_cfg = cwd_dir / "config.yaml"
+    cwd_cfg.write_text("lenses: []\n", encoding="utf-8")
+
+    monkeypatch.chdir(cwd_dir)
+    # Non-editable install where project_root lacks config.yaml falls back to cwd/config.yaml
+    paths_cwd = AppPaths.from_env(project_root=root, env=EnvReader(environ={}))
+    assert paths_cwd.config_path == cwd_cfg
+
+    # Explicit HEAR_CONFIG_PATH overrides both project_root and cwd
+    explicit_cfg = (tmp_path / "explicit.yaml").resolve()
+    paths_env = AppPaths.from_env(
+        project_root=root,
+        env=EnvReader(environ={"HEAR_CONFIG_PATH": str(explicit_cfg)}),
+    )
+    assert paths_env.config_path == explicit_cfg

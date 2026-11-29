@@ -57,7 +57,17 @@ class AppPaths:
         elif config_path is not None and config_path.strip():
             resolved_config = Path(config_path.strip()).expanduser().resolve()
         else:
-            resolved_config = resolved_root / "config.yaml"
+            env_cfg = (
+                env.get("HEAR_CONFIG_PATH")
+                if env is not None
+                else os.environ.get("HEAR_CONFIG_PATH", "").strip()
+            )
+            if env_cfg:
+                resolved_config = Path(env_cfg).expanduser().resolve()
+            else:
+                root_cfg = resolved_root / "config.yaml"
+                cwd_cfg = Path.cwd().resolve() / "config.yaml"
+                resolved_config = root_cfg if root_cfg.exists() or not cwd_cfg.exists() else cwd_cfg
         return cls(
             project_root=resolved_root,
             config_path=resolved_config,

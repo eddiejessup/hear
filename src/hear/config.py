@@ -45,6 +45,9 @@ class ConfigManager:
             file_mtime = self._safe_mtime()
             if file_mtime == 0.0 and not self.path.exists():
                 if self._cache is None:
+                    logger.warning(
+                        "config.yaml not found at %s; using empty AppConfig defaults", self.path
+                    )
                     self._cache = AppConfig()
                 return self._cache
 

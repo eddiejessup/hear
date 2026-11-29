@@ -7,7 +7,8 @@ ENV UV_COMPILE_BYTECODE=1 \
     HOST=0.0.0.0 \
     PORT=8080 \
     HEAR_NO_RELOAD=1 \
-    HEAR_DATA_DIR=/data
+    HEAR_DATA_DIR=/data \
+    HEAR_CONFIG_PATH=/app/config.yaml
 
 # hadolint ignore=DL3008
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
