@@ -1,0 +1,115 @@
+# Hear — Text Generation Architecture
+
+This document explains, in plain language, how Hear decides *when* to speak, *what angle* to take, *how* prompts are structured for Gemini, and *how* conversation memory is maintained across a walk.
+
+---
+
+## 1. High-Level Flow
+
+A walk is represented as a single continuous multi-turn Gemini conversation (`WalkSession` in `src/hear/session.py`). Each narration turn follows this pipeline:
+
+```text
+GPS trigger (or manual tap)
+  │
+  ▼
+1. Reverse geocode (lat, lon → street / neighbourhood / full address)
+  │
+  ▼
+2. Lens state machine (decide stay-or-switch options from walk history)
+  │
+  ▼
+3. Build static system instruction (base persona + active lens catalog + selection rules)
+   + compact per-turn user prompt (location, heading, motion, lens IDs)
+  │
+  ▼
+4. Call Gemini generateContent (full walk history + Google Search grounding + thinking)
+  │
+  ▼
+5. Parse & strip `LENS: <id>` header → record clean prose in history & SQLite → hand off to TTS
+```
+
+Only one generation turn (narration or user chat) can run at a time per session; overlapping requests are rejected immediately via an async lock.
+
+---
+
+## 2. When Narration Triggers
+
+When auto-trigger is enabled and audio is neither playing nor paused mid-clip, `WalkSession.compute_trigger_status` triggers a new stop after the cooldown (`min_cooldown_seconds`) has elapsed if any of the following hold:
+
+1. **Initial location:** First stop of the walk.
+2. **Distance moved:** The user has moved at least `min_distance_meters` (default `120m`) since the last narration trigger.
+3. **Max silence:** At least `max_silence_seconds` (default `200s`) have passed since the last audio ended (or last trigger), *and* the user has drifted at least `min_drift_for_silence_trigger_meters` (`15m`) so the app doesn't keep narrating while stationary indoors.
+
+---
+
+## 3. System Prompt & Prefix-Cache Design
+
+`WalkSession.build_system_prompt(config)` dynamically assembles the `system_instruction` sent to Gemini from three parts:
+
+1. **Base persona & rules** (`config.system_prompt` from `default_config.yaml` or a user profile override): tone, audience calibration, continuity/pacing rules, and spoken-audio formatting.
+2. **Available lens catalog** (`AVAILABLE LENSES:`): every currently enabled lens (`- <id> (<name>): <prompt>`). If all lenses are disabled, it falls back to all configured lenses; if none are configured, it falls back to a built-in `general_history` lens.
+3. **Lens selection protocol** (`LENS SELECTION:`, included whenever more than one lens is active): explains how to interpret `Candidate Lenses` vs. `Current Lens` + `Switch Candidates`, instructs the model to choose its lens *before* searching (avoiding wasted searches across all options), specifies the `LENS: <lens_id>` first-line header for narration turns, and tells the model to omit that header on direct user chat replies.
+
+**Why put the lens catalog in `system_instruction`?**
+* The assembled `system_instruction` is **identical across every narration and chat turn** in a walk, maximizing Gemini's implicit prefix/KV cache hits.
+* Full lens descriptions are sent **once** instead of being repeated and accumulated in conversation history on every stop—avoiding token bloat and keeping rejected lens prompts out of the model's context.
+* `config.system_prompt` and `config.lenses` remain clean and independently editable in `default_config.yaml` and the settings UI.
+
+---
+
+## 4. The Lens State Machine (Stay vs. Switch)
+
+Rather than picking 3 completely random lenses at every stop (which forces abrupt topic jumps and fights conversational continuity), `WalkSession.select_lens_menu` models lens choice as a **stay-or-switch state machine** derived directly from the narration messages in `self.ui_messages` (requiring no extra database columns and surviving server restarts):
+
+* **Stop 1 (no current lens yet):**
+  * Samples **3** lenses from the active pool (`Candidate Lenses: id1, id2, id3`).
+* **Subsequent stops (currently in lens `L` for `streak` consecutive narration stops):**
+  * If `streak < MAX_LENS_STREAK` (default `3`), the model is offered **3 total options**:
+    * `Current Lens: <L> (<streak> stop/stops)` — stay on the same thread if the new spot naturally extends or contrasts it.
+    * `Switch Candidates: <alt1>, <alt2>` — pivot to one of 2 fresh lenses.
+  * Once `streak` reaches `MAX_LENS_STREAK` (`3` consecutive stops, roughly ~360m / 4–5 minutes of walking), `Current Lens` is dropped (provided at least one other lens is active) and the model is given up to **3 fresh `Candidate Lenses`** (or `Selected Lens` in a 2-lens pool) to start a new chapter. This prevents LLM continuation inertia from locking a whole walk onto one theme.
+* **Recency cooldown (`_RECENT_LENS_COOLDOWN = 3`):**
+  * Whenever sampling fresh candidates or switch candidates, the last 3 distinct chosen lens IDs are excluded first (falling back gracefully to the remaining pool if the user has only enabled a small number of lenses).
+  * Lenses that were *offered* as candidates but not chosen are never penalized.
+* **Edge cases handled automatically:**
+  * **Interleaved chat turns:** Streak and recency tracking filter strictly to `type == "narration"` messages, so asking a follow-up question mid-walk never breaks the current chapter.
+  * **Mid-walk config edits:** `Current Lens` is only offered if that lens ID is still enabled in the current config.
+  * **Single enabled lens:** Skips selection entirely and emits `Selected Lens: <id>`.
+
+---
+
+## 5. Per-Turn Prompt Format
+
+Each narration turn appends a compact user message (`WalkSession.build_narration_prompt`) containing only the current stop's context and lens IDs:
+
+```text
+[LOCATION TRIGGER — Fleet Street, City of London]
+Coordinates: 51.51410, -0.10720 | Heading: E (90°)
+Motion: +145m in 110s | trigger: distance (145m >= 120m)
+Full address context: Fleet Street, Temple, City of London, Greater London, UK
+
+Current Lens: toponymy_lore (1 stop)
+Switch Candidates: urban_ecology, commerce_capital
+```
+
+On the first stop (or after hitting `MAX_LENS_STREAK`), the last two lines become a single `Candidate Lenses: id1, id2, id3` line.
+
+---
+
+## 6. Model Call, Grounding & Response Parsing
+
+1. **Gemini call (`GeminiClient.generate_text` in `src/hear/gemini.py`):**
+   * Sends the full append-only `gemini_contents` history plus the new user turn, `system_instruction`, optional `thinkingConfig` (`thinking_level`), and optional `google_search` tool.
+   * Extracts non-thought text parts, web search queries, grounding sources (capped to 6), and token usage metadata (`prompt_tokens`, `cached_tokens`, `thought_tokens`, `tool_use_prompt_tokens`, `output_tokens`).
+2. **Lens parsing (`WalkSession.parse_chosen_lens`):**
+   * Parses and strips the leading `LENS: <lens_id>` line before the text is sent to TTS or saved into conversation history.
+   * Matches against the turn's offered candidates first, then against the full active lens catalog (so the UI badge and streak state stay accurate if the model ever picks another valid lens), falling back to the first candidate (`current_lens` on stay-or-switch turns) if missing or unrecognized.
+3. **History & persistence (`src/hear/db.py`):**
+   * The raw user turn and the cleaned assistant prose (without the `LENS:` header) are appended to `self.gemini_contents` without mutating earlier turns, preserving prefix-cache continuity.
+   * The turn, prompt text, chosen lens, grounding sources, latencies, and token usage events are persisted to SQLite (`hear.db`) so sessions can be seamlessly rehydrated across restarts.
+
+---
+
+## 7. Direct User Chat Turns
+
+When the user sends a chat message (`WalkSession.execute_chat_turn`), Hear prefixes it with their current location (`[User current location: ...]`) and runs it through the exact same `run_gemini_turn` path—sharing the full walk conversation history and the exact same static `system_instruction`. Because `LENS SELECTION` instructs the model to omit the `LENS:` header on direct chat messages, the reply flows naturally in the same voice without disrupting either the prefix cache or the narration lens state machine.

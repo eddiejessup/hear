@@ -36,6 +36,7 @@ class FakeGeminiClient:
                 "model": model,
                 "enable_google_search": enable_google_search,
                 "thinking_level": thinking_level,
+                "system_prompt": system_prompt,
                 "prompt": contents[-1].parts[0].text if contents and contents[-1].parts else "",
             }
         )

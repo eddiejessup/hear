@@ -128,8 +128,178 @@ def test_narration_turn_single_enabled_lens_uses_direct_prompt() -> None:
     assert msg.lens is not None
     assert msg.lens.id == "econ"
     assert msg.text == "Direct narration."
-    assert "Selected Lens (Economics):" in str(fake_gemini.text_calls[0]["prompt"])
+    assert "Selected Lens: econ" in str(fake_gemini.text_calls[0]["prompt"])
+    assert "Econ prompt" not in str(fake_gemini.text_calls[0]["prompt"])
+    assert "Econ prompt" in str(fake_gemini.text_calls[0]["system_prompt"])
+    assert "LENS SELECTION:" not in str(fake_gemini.text_calls[0]["system_prompt"])
     assert "Candidate Lenses:" not in str(fake_gemini.text_calls[0]["prompt"])
+
+
+def test_build_system_prompt_and_prefix_stability_across_narration_and_chat(
+    walk_config: AppConfig,
+) -> None:
+    cfg = walk_config.model_copy(update={"system_prompt": "Base walking instructions."})
+    system_prompt = WalkSession.build_system_prompt(cfg)
+    assert "Base walking instructions." in system_prompt
+    assert "AVAILABLE LENSES:" in system_prompt
+    assert "- econ (Economics): Econ prompt" in system_prompt
+    assert "- pol (Politics): Pol prompt" in system_prompt
+    assert "- off (Disabled)" not in system_prompt
+    assert "LENS SELECTION:" in system_prompt
+
+    geo = make_geo()
+    fake_gemini = FakeGeminiClient(
+        [
+            GeminiTextResult(text="LENS: econ\n\nFirst stop.", search_queries=[], sources=[]),
+            GeminiTextResult(text="Chat reply here.", search_queries=[], sources=[]),
+            GeminiTextResult(text="LENS: pol\n\nSecond stop.", search_queries=[], sources=[]),
+        ]
+    )
+    session = WalkSession("anon:test_cache_prefix", gemini=fake_gemini)
+
+    asyncio.run(session.execute_narration_turn(cfg, 51.5142, -0.0885, None, geo))
+    asyncio.run(session.execute_chat_turn(cfg, "Tell me more", 51.5142, -0.0885, geo.short_label))
+    asyncio.run(session.execute_narration_turn(cfg, 51.5155, -0.0885, None, geo))
+
+    sys_prompts = [call["system_prompt"] for call in fake_gemini.text_calls]
+    assert sys_prompts[0] == sys_prompts[1] == sys_prompts[2] == system_prompt
+    # Full lens descriptions must stay in system_prompt, not be repeated in user turns
+    assert "Econ prompt" not in str(fake_gemini.text_calls[0]["prompt"])
+    assert "Pol prompt" not in str(fake_gemini.text_calls[2]["prompt"])
+
+
+def test_lens_state_machine_stay_switch_streak_and_hard_cap() -> None:
+    cfg = AppConfig(
+        lenses=[
+            LensConfig(id=f"l{i}", name=f"Lens {i}", enabled=True, prompt=f"Prompt {i}")
+            for i in range(6)
+        ]
+    )
+    geo = make_geo()
+    fake_gemini = FakeGeminiClient(
+        [
+            GeminiTextResult(text="LENS: l0\n\nStop 1.", search_queries=[], sources=[]),
+            GeminiTextResult(text="Quick chat reply.", search_queries=[], sources=[]),
+            GeminiTextResult(text="LENS: l0\n\nStop 2 (stay).", search_queries=[], sources=[]),
+            GeminiTextResult(text="LENS: l0\n\nStop 3 (stay).", search_queries=[], sources=[]),
+            GeminiTextResult(text="LENS: l3\n\nStop 4 (pivot).", search_queries=[], sources=[]),
+            GeminiTextResult(text="LENS: l3\n\nStop 5 (stay l3).", search_queries=[], sources=[]),
+        ]
+    )
+    session = WalkSession("anon:test_state_machine", gemini=fake_gemini)
+
+    # Turn 1: open 3-candidate menu
+    msg1 = asyncio.run(session.execute_narration_turn(cfg, 51.5142, -0.0885, None, geo))
+    assert msg1.lens is not None
+    assert msg1.lens.id == "l0"
+    p1 = str(fake_gemini.text_calls[0]["prompt"])
+    assert "Candidate Lenses:" in p1
+    assert "Current Lens:" not in p1
+
+    # Interleaved chat turn must not reset the narration lens streak
+    asyncio.run(
+        session.execute_chat_turn(cfg, "Who built that?", 51.5142, -0.0885, geo.short_label)
+    )
+
+    # Turn 2: stay-or-switch with l0 (1 stop) + 2 switch candidates
+    msg2 = asyncio.run(session.execute_narration_turn(cfg, 51.5152, -0.0885, None, geo))
+    assert msg2.lens is not None
+    assert msg2.lens.id == "l0"
+    p2 = str(fake_gemini.text_calls[2]["prompt"])
+    assert "Current Lens: l0 (1 stop)\nSwitch Candidates:" in p2
+    switch_line_2 = p2.split("Switch Candidates: ", 1)[1].splitlines()[0]
+    switch_ids_2 = [tok.strip() for tok in switch_line_2.split(",")]
+    assert len(switch_ids_2) == 2
+    assert "l0" not in switch_ids_2
+
+    # Turn 3: streak incremented to 2 stops
+    msg3 = asyncio.run(session.execute_narration_turn(cfg, 51.5162, -0.0885, None, geo))
+    assert msg3.lens is not None
+    assert msg3.lens.id == "l0"
+    p3 = str(fake_gemini.text_calls[3]["prompt"])
+    assert "Current Lens: l0 (2 stops)\nSwitch Candidates:" in p3
+
+    # Turn 4: hit MAX_LENS_STREAK (3) -> forced fresh 3-candidate menu excluding l0
+    msg4 = asyncio.run(session.execute_narration_turn(cfg, 51.5172, -0.0885, None, geo))
+    assert msg4.lens is not None
+    assert msg4.lens.id == "l3"
+    p4 = str(fake_gemini.text_calls[4]["prompt"])
+    assert "Candidate Lenses:" in p4
+    assert "Current Lens:" not in p4
+    cand_line_4 = p4.split("Candidate Lenses: ", 1)[1].splitlines()[0]
+    cand_ids_4 = [tok.strip() for tok in cand_line_4.split(",")]
+    assert len(cand_ids_4) == 3
+    assert "l0" not in cand_ids_4
+
+    # Turn 5: streak reset to 1 stop on l3; switch candidates exclude recently used l0
+    msg5 = asyncio.run(session.execute_narration_turn(cfg, 51.5182, -0.0885, None, geo))
+    assert msg5.lens is not None
+    assert msg5.lens.id == "l3"
+    p5 = str(fake_gemini.text_calls[5]["prompt"])
+    assert "Current Lens: l3 (1 stop)\nSwitch Candidates:" in p5
+    switch_line_5 = p5.split("Switch Candidates: ", 1)[1].splitlines()[0]
+    switch_ids_5 = [tok.strip() for tok in switch_line_5.split(",")]
+    assert len(switch_ids_5) == 2
+    assert "l3" not in switch_ids_5
+    assert "l0" not in switch_ids_5
+
+
+def test_select_lens_menu_handles_disabled_current_lens_and_catalog_fallback() -> None:
+    lenses = [
+        LensConfig(id="a", name="Lens A", enabled=True, prompt="Prompt A"),
+        LensConfig(id="b", name="Lens B", enabled=True, prompt="Prompt B"),
+        LensConfig(id="c", name="Lens C", enabled=True, prompt="Prompt C"),
+        LensConfig(id="d", name="Lens D", enabled=True, prompt="Prompt D"),
+    ]
+    cfg = AppConfig(lenses=lenses)
+    geo = make_geo()
+    fake_gemini = FakeGeminiClient(
+        [GeminiTextResult(text="LENS: a\n\nStop 1.", search_queries=[], sources=[])]
+    )
+    session = WalkSession("anon:test_disabled_current", gemini=fake_gemini)
+    asyncio.run(session.execute_narration_turn(cfg, 51.5142, -0.0885, None, geo))
+
+    # Disable current lens "a" -> falls back to open Candidate Lenses menu without "a"
+    cfg_without_a = AppConfig(lenses=[lenses[0].model_copy(update={"enabled": False}), *lenses[1:]])
+    menu = session.select_lens_menu(cfg_without_a)
+    assert menu.current_lens is None
+    assert menu.current_streak == 0
+    assert {lens.id for lens in menu.candidates} == {"b", "c", "d"}
+
+    # parse_chosen_lens matches fallback_catalog when model picks another active lens
+    chosen, body = WalkSession.parse_chosen_lens(
+        "LENS: d\n\nCatalog lens body.",
+        candidates=lenses[:2],
+        fallback_catalog=lenses,
+    )
+    assert chosen.id == "d"
+    assert body == "Catalog lens body."
+
+
+def test_two_lens_pool_honors_max_streak_and_strips_header(walk_config: AppConfig) -> None:
+    # walk_config has 2 enabled lenses: econ and pol
+    geo = make_geo()
+    fake_gemini = FakeGeminiClient(
+        [
+            GeminiTextResult(text="LENS: econ\n\nStop 1.", search_queries=[], sources=[]),
+            GeminiTextResult(text="LENS: econ\n\nStop 2.", search_queries=[], sources=[]),
+            GeminiTextResult(text="LENS: econ\n\nStop 3.", search_queries=[], sources=[]),
+            GeminiTextResult(
+                text="LENS: pol\n\nStop 4 forced switch.", search_queries=[], sources=[]
+            ),
+        ]
+    )
+    session = WalkSession("anon:test_two_lens_cap", gemini=fake_gemini)
+
+    for _ in range(3):
+        asyncio.run(session.execute_narration_turn(walk_config, 51.5142, -0.0885, None, geo))
+
+    msg4 = asyncio.run(session.execute_narration_turn(walk_config, 51.5152, -0.0885, None, geo))
+    assert msg4.lens is not None
+    assert msg4.lens.id == "pol"
+    assert msg4.text == "Stop 4 forced switch."
+    assert fake_gemini.tts_calls[3] == "Stop 4 forced switch."
+    assert "Selected Lens: pol" in str(fake_gemini.text_calls[3]["prompt"])
 
 
 def test_narration_turn_includes_motion_and_trigger_reason() -> None:

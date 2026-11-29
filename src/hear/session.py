@@ -44,6 +44,8 @@ INITIAL_LOCATION_CHAT_GRACE_SECONDS = 15.0
 LOCATION_SAMPLE_MIN_DISTANCE_METERS = 20.0
 LOCATION_SAMPLE_MIN_INTERVAL_SECONDS = 30.0
 MAX_CANDIDATE_LENSES = 3
+MAX_LENS_STREAK = 3
+_RECENT_LENS_COOLDOWN = 3
 _SAFE_ID_RE = re.compile(r"[^a-z0-9_-]+")
 _LENS_HEADER_RE = re.compile(
     r"^\s*(?:[*_`#>\s]*)LENS(?:\s+ID)?\s*:\s*(.+?)\s*$",
@@ -68,6 +70,13 @@ class TurnResult:
     timestamp: float
     llm_latency_ms: int
     tts_latency_ms: int | None
+
+
+@dataclass(frozen=True)
+class LensMenu:
+    candidates: list[LensConfig]
+    current_lens: LensConfig | None = None
+    current_streak: int = 0
 
 
 @dataclass
@@ -458,7 +467,7 @@ class WalkSession:
             t_llm = time.monotonic()
             llm_result = await self._gemini.generate_text(
                 contents=trial_contents,
-                system_prompt=config.system_prompt,
+                system_prompt=self.build_system_prompt(config),
                 model=gemini_cfg.model,
                 enable_google_search=gemini_cfg.enable_google_search,
                 thinking_level=gemini_cfg.thinking_level,
@@ -510,25 +519,137 @@ class WalkSession:
         )
 
     @staticmethod
-    def sample_lenses(config: AppConfig, max_count: int = MAX_CANDIDATE_LENSES) -> list[LensConfig]:
+    def active_lenses(config: AppConfig) -> list[LensConfig]:
         all_lenses = config.lenses
         enabled_lenses = [lens for lens in all_lenses if lens.enabled]
-        if not enabled_lenses:
-            enabled_lenses = all_lenses or [
-                LensConfig(
-                    id="general_history",
-                    name="Deep Local History",
-                    prompt=(
-                        "Explore the structural, economic, and political history "
-                        "of this immediate location."
-                    ),
-                )
-            ]
-        count = max(1, min(max_count, len(enabled_lenses)))
-        return random.sample(enabled_lenses, count)
+        if enabled_lenses:
+            return enabled_lenses
+        if all_lenses:
+            return list(all_lenses)
+        return [
+            LensConfig(
+                id="general_history",
+                name="Deep Local History",
+                prompt=(
+                    "Explore the structural, economic, and political history "
+                    "of this immediate location."
+                ),
+            )
+        ]
+
+    @classmethod
+    def build_system_prompt(cls, config: AppConfig) -> str:
+        base = config.system_prompt.strip()
+        lenses = cls.active_lenses(config)
+        lens_lines = "\n".join(
+            f"- {lens.id} ({lens.name}): {lens.prompt.strip()}" for lens in lenses
+        )
+        sections: list[str] = []
+        if base:
+            sections.append(base)
+        sections.append(f"AVAILABLE LENSES:\n{lens_lines}")
+        if len(lenses) > 1:
+            sections.append(
+                "LENS SELECTION:\n"
+                "- On location-triggered turns, you are given either `Candidate Lenses` or a "
+                "`Current Lens` (with consecutive stop count) plus `Switch Candidates`.\n"
+                "- Stay on `Current Lens` when this spot naturally extends or contrasts the "
+                "thread; switch to a `Switch Candidate` when a fresh angle fits better.\n"
+                "- Choose your lens first, then search only for that chosen lens rather than "
+                "researching every option.\n"
+                "- Start location-triggered replies with one exact line:\n"
+                "  LENS: <lens_id>\n"
+                "  followed by a blank line and the spoken commentary.\n"
+                "- On direct user chat messages, reply naturally without a `LENS:` header."
+            )
+        return "\n\n".join(sections)
+
+    def _recent_chosen_lens_ids(self) -> list[str]:
+        """Return chosen narration lens IDs in chronological order (oldest -> newest)."""
+        return [
+            msg.lens.id
+            for msg in self.ui_messages
+            if isinstance(msg, AssistantMessage)
+            and msg.type == "narration"
+            and msg.lens is not None
+        ]
 
     @staticmethod
-    def parse_chosen_lens(raw_text: str, candidates: list[LensConfig]) -> tuple[LensConfig, str]:
+    def _sample_fresh_lenses(
+        pool: list[LensConfig],
+        count: int,
+        recent_ids: set[str],
+    ) -> list[LensConfig]:
+        if count >= len(pool):
+            return list(pool)
+        fresh = [lens for lens in pool if lens.id not in recent_ids]
+        if len(fresh) >= count:
+            return random.sample(fresh, count)
+        stale = [lens for lens in pool if lens.id in recent_ids]
+        return [*fresh, *random.sample(stale, count - len(fresh))]
+
+    def select_lens_menu(
+        self, config: AppConfig, max_count: int = MAX_CANDIDATE_LENSES
+    ) -> LensMenu:
+        lenses = self.active_lenses(config)
+        count = max(1, min(max_count, len(lenses)))
+        if count == 1:
+            return LensMenu(candidates=[lenses[0]])
+
+        history = self._recent_chosen_lens_ids()
+        recent_distinct: list[str] = []
+        for lid in reversed(history):
+            if lid not in recent_distinct:
+                recent_distinct.append(lid)
+                if len(recent_distinct) >= _RECENT_LENS_COOLDOWN:
+                    break
+        recent_set = set(recent_distinct)
+
+        current_lens: LensConfig | None = None
+        current_streak = 0
+        if history:
+            last_id = history[-1]
+            for lens in lenses:
+                if lens.id == last_id:
+                    current_lens = lens
+                    break
+            if current_lens is not None:
+                for lid in reversed(history):
+                    if lid == last_id:
+                        current_streak += 1
+                    else:
+                        break
+
+        if current_lens is not None:
+            remaining = [lens for lens in lenses if lens.id != current_lens.id]
+            if current_streak >= MAX_LENS_STREAK and remaining:
+                sampled = self._sample_fresh_lenses(
+                    remaining, min(count, len(remaining)), recent_set
+                )
+                return LensMenu(candidates=sampled)
+            switch_count = min(count - 1, len(remaining))
+            switch_candidates = self._sample_fresh_lenses(remaining, switch_count, recent_set)
+            return LensMenu(
+                candidates=[current_lens, *switch_candidates],
+                current_lens=current_lens,
+                current_streak=current_streak,
+            )
+
+        sampled = self._sample_fresh_lenses(lenses, count, recent_set)
+        return LensMenu(candidates=sampled)
+
+    def sample_lenses(
+        self, config: AppConfig, max_count: int = MAX_CANDIDATE_LENSES
+    ) -> list[LensConfig]:
+        return self.select_lens_menu(config, max_count=max_count).candidates
+
+    @staticmethod
+    def parse_chosen_lens(
+        raw_text: str,
+        candidates: list[LensConfig],
+        *,
+        fallback_catalog: list[LensConfig] | None = None,
+    ) -> tuple[LensConfig, str]:
         if not candidates:
             raise ValueError("candidates must contain at least one lens")
         stripped = raw_text.strip()
@@ -543,12 +664,16 @@ class WalkSession:
 
         raw_token = match.group(1).strip().strip("`*_\"'()[].,:")
         token_lower = raw_token.lower()
-        for lens in candidates:
-            if lens.id.lower() == token_lower:
-                return lens, body
-        for lens in candidates:
-            if lens.name.lower() == token_lower:
-                return lens, body
+        search_groups = [candidates]
+        if fallback_catalog:
+            search_groups.append(fallback_catalog)
+        for group in search_groups:
+            for lens in group:
+                if lens.id.lower() == token_lower:
+                    return lens, body
+            for lens in group:
+                if lens.name.lower() == token_lower:
+                    return lens, body
         return candidates[0], body
 
     def compute_trigger_status(
@@ -651,6 +776,8 @@ class WalkSession:
         delta_meters: float | None = None,
         elapsed_seconds: float | None = None,
         trigger_reason: str | None = None,
+        current_lens: LensConfig | None = None,
+        current_streak: int = 0,
     ) -> str:
         if not lenses:
             raise ValueError("lenses must contain at least one lens")
@@ -675,21 +802,22 @@ class WalkSession:
             lens = lenses[0]
             return (
                 f"{header}"
-                f"Selected Lens ({lens.name}): {lens.prompt}\n\n"
+                f"Selected Lens: {lens.id}\n\n"
                 "Continue the walk's spoken commentary for this spot through this lens."
             )
 
-        lens_lines = "\n".join(f"- {lens.id} ({lens.name}): {lens.prompt}" for lens in lenses)
-        return (
-            f"{header}"
-            "Candidate Lenses:\n"
-            f"{lens_lines}\n\n"
-            "Pick the single candidate lens that gives the sharpest, most verifiable, "
-            "and least repetitive angle right here. "
-            "Start with one exact line:\n"
-            "LENS: <lens_id>\n"
-            "followed by a blank line and then the spoken commentary continuing the walk."
-        )
+        if current_lens is not None:
+            switch_ids = ", ".join(lens.id for lens in lenses if lens.id != current_lens.id)
+            stop_word = "stop" if current_streak == 1 else "stops"
+            streak_suffix = f" ({current_streak} {stop_word})" if current_streak > 0 else ""
+            return (
+                f"{header}"
+                f"Current Lens: {current_lens.id}{streak_suffix}\n"
+                f"Switch Candidates: {switch_ids}"
+            )
+
+        candidate_ids = ", ".join(lens.id for lens in lenses)
+        return f"{header}Candidate Lenses: {candidate_ids}"
 
     @staticmethod
     def _build_assistant_message(
@@ -759,19 +887,27 @@ class WalkSession:
         device_id: str | None = None,
         on_phase: PhaseCallback | None = None,
     ) -> AssistantMessage:
-        candidate_lenses = self.sample_lenses(config)
+        active_lenses = self.active_lenses(config)
+        lens_menu = self.select_lens_menu(config)
+        candidate_lenses = lens_menu.candidates
         chosen_lens = candidate_lenses[0]
         message_id = uuid.uuid4().hex[:10]
         location = MessageLocation(lat=lat, lon=lon, short_label=geo.short_label)
         logger.debug(
             "narration_lenses_sampled",
             candidates=[lens.id for lens in candidate_lenses],
+            current_lens=lens_menu.current_lens.id if lens_menu.current_lens else None,
+            current_streak=lens_menu.current_streak,
             location=geo.short_label,
         )
 
         def _extract_lens(raw_text: str) -> str:
             nonlocal chosen_lens
-            chosen_lens, cleaned = self.parse_chosen_lens(raw_text, candidate_lenses)
+            chosen_lens, cleaned = self.parse_chosen_lens(
+                raw_text,
+                candidate_lenses,
+                fallback_catalog=active_lenses,
+            )
             logger.debug(
                 "narration_lens_selected",
                 lens=chosen_lens.id,
@@ -817,6 +953,8 @@ class WalkSession:
             delta_meters=delta_meters,
             elapsed_seconds=elapsed_seconds,
             trigger_reason=reason,
+            current_lens=lens_menu.current_lens,
+            current_streak=lens_menu.current_streak,
         )
         if on_phase is not None:
             await on_phase("researching", {"short_label": geo.short_label})
@@ -824,7 +962,7 @@ class WalkSession:
             config,
             location_prompt,
             device_id=device_id,
-            transform_text=_extract_lens if len(candidate_lenses) > 1 else None,
+            transform_text=_extract_lens if len(active_lenses) > 1 else None,
             on_text_ready=_on_text_ready if on_phase is not None else None,
         )
 
