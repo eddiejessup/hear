@@ -330,6 +330,33 @@ class _RequestLoggingMiddleware:
                     )
 
 
+class _StaticRevalidateMiddleware:
+    """Ensure HTML/JS/CSS assets always revalidate ETag so deploys never mix stale JS & HTML."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = str(scope.get("path", ""))
+        if path != "/" and not path.startswith("/static/"):
+            await self.app(scope, receive, send)
+            return
+
+        async def send_wrapper(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = list(message.get("headers") or [])
+                if not any(k.lower() == b"cache-control" for k, _ in headers):
+                    headers.append((b"cache-control", b"no-cache"))
+                    message["headers"] = headers
+            await send(message)
+
+        await self.app(scope, receive, send_wrapper)
+
+
 def create_app(
     *,
     container: AppContainer | None = None,
@@ -404,6 +431,7 @@ def create_app(
 
     app.add_middleware(_AuthMiddleware, auth=c.auth)
     app.add_middleware(_RequestLoggingMiddleware, events=c.events, db=c.db)
+    app.add_middleware(_StaticRevalidateMiddleware)
     app.add_middleware(GZipMiddleware, minimum_size=500)
 
     @app.get("/", response_model=None)
