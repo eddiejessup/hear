@@ -158,41 +158,41 @@ export function computeTriggerGate(state = appState, nowMs = Date.now()) {
     };
   }
   if (isPlayingAudio(state)) {
-    return { code: "playing", label: "Playing audio", tone: "active" };
+    return { code: "playing", label: "Playing", tone: "active" };
   }
   const serverAckedPause = state.network.lastPingSnapshot?.isPausedAudio === true;
   const pauseHold = serverAckedPause
     ? Boolean(state.trigger.status?.is_paused_audio)
     : isPausedAudio(state) || Boolean(state.trigger.status?.is_paused_audio);
   if (pauseHold) {
-    return { code: "paused_hold", label: "Paused (holding)", tone: "warn" };
+    return { code: "paused_hold", label: "Paused", tone: "warn" };
   }
 
-  const gpsStatus = getEffectiveGpsStatus(state, nowMs);
-  if (gpsStatus === GpsState.UNSUPPORTED || gpsStatus === GpsState.ERROR) {
-    return { code: "gps_error", label: "GPS unavailable", tone: "error" };
-  }
-  if (!state.gps.coords || gpsStatus === GpsState.WAITING) {
-    return { code: "no_gps", label: "Waiting for GPS", tone: "warn" };
-  }
-  if (gpsStatus === GpsState.STALE) {
-    const staleS = Math.floor((nowMs - state.gps.lastFixAt) / 1000);
-    return { code: "gps_stale", label: `GPS stale (${staleS}s)`, tone: "warn" };
-  }
-
-  const trig = state.trigger.status;
   const autoEnabled = Boolean(state.device.autoTriggerEnabled);
   if (!autoEnabled) {
     return { code: "manual", label: "Manual", tone: "muted" };
   }
 
+  const gpsStatus = getEffectiveGpsStatus(state, nowMs);
+  if (gpsStatus === GpsState.UNSUPPORTED || gpsStatus === GpsState.ERROR) {
+    return { code: "gps_error", label: "GPS err", tone: "error" };
+  }
+  if (!state.gps.coords || gpsStatus === GpsState.WAITING) {
+    return { code: "no_gps", label: "GPS wait", tone: "warn" };
+  }
+  if (gpsStatus === GpsState.STALE) {
+    return { code: "gps_stale", label: "GPS stale", tone: "warn" };
+  }
+
+  const trig = state.trigger.status;
+
   const cooldownS = getEstimatedCooldownRemaining(state, nowMs);
   if (cooldownS > 0) {
-    return { code: "cooldown", label: `Cooldown: ${Math.ceil(cooldownS)}s`, tone: "warn" };
+    return { code: "cooldown", label: `Wait ${Math.ceil(cooldownS)}s`, tone: "warn" };
   }
 
   if (trig?.should_trigger) {
-    return { code: "ready", label: "Trigger ready", tone: "ok" };
+    return { code: "ready", label: "Ready", tone: "ok" };
   }
 
   return { code: "armed", label: "Armed", tone: "ok" };

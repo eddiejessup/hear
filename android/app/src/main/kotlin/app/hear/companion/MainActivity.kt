@@ -283,7 +283,6 @@ class MainActivity : ComponentActivity() {
               when {
                 !status.lastError.isNullOrBlank() -> "⚠ ${status.lastError}"
                 status.isGenerating -> "Generating audio…"
-                status.isWalking && !status.shortLabel.isNullOrBlank() -> status.shortLabel!!
                 status.isWalking -> "Background GPS active"
                 else -> activeUrl.removePrefix("https://").removePrefix("http://")
               },

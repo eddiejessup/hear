@@ -1,4 +1,5 @@
 :root {
+  color-scheme: dark;
   --bg: #0b0f17;
   --panel: #131a27;
   --panel-alt: #1a2334;
@@ -34,7 +35,7 @@ body {
 header {
   background: var(--panel);
   border-bottom: 1px solid var(--border);
-  padding: 10px 14px;
+  padding: 7px 12px;
   flex-shrink: 0;
 }
 
@@ -83,7 +84,7 @@ header {
   color: var(--text);
   border: 1px solid var(--border);
   border-radius: 10px;
-  padding: 6px 10px;
+  padding: 4px 9px;
   font-size: 0.8rem;
   font-weight: 500;
   cursor: pointer;
@@ -98,10 +99,10 @@ header {
 }
 
 .location-bar {
-  margin-top: 8px;
+  margin-top: 5px;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 3px;
 }
 
 .loc-title {
@@ -116,8 +117,8 @@ header {
 .telemetry-row {
   display: flex;
   flex-wrap: wrap;
-  gap: 10px;
-  font-size: 0.76rem;
+  gap: 5px;
+  font-size: 0.72rem;
   color: var(--muted);
   align-items: center;
 }
@@ -126,10 +127,11 @@ header {
   background: var(--panel-alt);
   color: var(--muted);
   border: 1px solid var(--border);
-  padding: 2px 7px;
+  padding: 2px 6px;
   border-radius: 6px;
   font: inherit;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 .badge.clickable {
   cursor: pointer;
@@ -193,11 +195,11 @@ header {
 .controls-section {
   background: var(--panel);
   border-bottom: 1px solid var(--border);
-  padding: 10px 14px;
+  padding: 7px 12px;
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
 }
 
 .primary-actions {
@@ -212,8 +214,8 @@ header {
   color: #fff;
   border: none;
   border-radius: 12px;
-  padding: 12px 16px;
-  font-size: 0.96rem;
+  padding: 9px 14px;
+  font-size: 0.92rem;
   font-weight: 600;
   cursor: pointer;
   display: flex;
@@ -234,7 +236,7 @@ header {
 .audio-bar {
   background: #101826;
   border-bottom: 1px solid var(--border);
-  padding: 8px 14px;
+  padding: 5px 12px;
   display: none;
   align-items: center;
   gap: 10px;
@@ -245,7 +247,7 @@ header {
 }
 .audio-bar audio {
   flex: 1;
-  height: 34px;
+  height: 30px;
 }
 .speed-btn {
   background: var(--panel-alt);

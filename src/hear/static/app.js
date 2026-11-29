@@ -138,20 +138,20 @@ function renderStateUI() {
   // 2. GPS freshness badge
   const gpsBadge = document.getElementById("gpsStatusBadge");
   if (gpsStatus === GpsState.SIMULATED) {
-    setBadge(gpsBadge, "GPS: sim", "active");
+    setBadge(gpsBadge, "GPS sim", "active");
   } else if (nativeIdle) {
-    setBadge(gpsBadge, "GPS: off", "muted");
+    setBadge(gpsBadge, "GPS off", "muted");
   } else if (gpsStatus === GpsState.ACTIVE) {
     const age = formatAgeShort(appState.gps.lastFixAt, nowMs);
     const acc = coords?.accuracy ? ` ±${Math.round(coords.accuracy)}m` : "";
-    setBadge(gpsBadge, `GPS: ${age}${acc}`, "ok");
+    setBadge(gpsBadge, `GPS ${age}${acc}`, "ok");
   } else if (gpsStatus === GpsState.STALE) {
     const age = formatAgeShort(appState.gps.lastFixAt, nowMs);
-    setBadge(gpsBadge, `GPS stale (${age})`, "warn");
+    setBadge(gpsBadge, `GPS stale ${age}`, "warn");
   } else if (gpsStatus === GpsState.ERROR || gpsStatus === GpsState.UNSUPPORTED) {
-    setBadge(gpsBadge, "GPS: err", "error");
+    setBadge(gpsBadge, "GPS err", "error");
   } else {
-    setBadge(gpsBadge, "GPS: waiting", "warn");
+    setBadge(gpsBadge, "GPS wait", "warn");
   }
 
   // 3. Distance badge
@@ -163,7 +163,7 @@ function renderStateUI() {
     trig?.distance_moved_m !== null && trig?.distance_moved_m !== undefined
       ? `${Math.round(trig.distance_moved_m)}m`
       : "0m";
-  setBadge(distBadge, `Moved: ${distVal} / ${minDist}m`, "muted");
+  setBadge(distBadge, `${distVal}/${minDist}m`, "muted");
 
   // 4. Primary trigger/activity gate badge (clickable to inspect full state)
   const gateBadge = document.getElementById("statusGateBadge");
@@ -177,9 +177,9 @@ function renderStateUI() {
     setBadge(syncBadge, "Sync err", "error");
   } else if (appState.network.lastPingAt) {
     const pingAge = formatAgeShort(appState.network.lastPingAt, nowMs);
-    setBadge(syncBadge, `Sync: ${pingAge}`, "muted");
+    setBadge(syncBadge, `Sync ${pingAge}`, "muted");
   } else {
-    setBadge(syncBadge, "Sync: --", "muted");
+    setBadge(syncBadge, "Sync --", "muted");
   }
 
   // 6. Collapsible State Inspector panel (only render DOM when expanded)
