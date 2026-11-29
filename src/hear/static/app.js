@@ -102,22 +102,47 @@ function setBadge(el, text, tone = "muted") {
   el.className = `badge${clickable}${toneClass}`;
 }
 
+const ICON_HERE = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9" /><circle cx="12" cy="12" r="5" /><circle cx="12" cy="12" r="1.8" fill="currentColor" stroke="none" /></svg>`;
+const ICON_SEND = `<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6" /></svg>`;
+const ICON_SPIN = `<svg class="spin-icon" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-6.219-8.56" /></svg>`;
+const ICON_PIN = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 21s-6-5.33-6-10a6 6 0 1 1 12 0c0 4.67-6 10-6 10Z" /><circle cx="12" cy="11" r="2.2" /></svg>`;
+const ICON_PLAY = `<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6,4 20,12 6,20" /></svg>`;
+let lastActionMode = null;
+
+function updateActionButton() {
+  const btn = document.getElementById("sendBtn");
+  const input = document.getElementById("chatInput");
+  if (!btn || !input) return;
+
+  const generating = isGenerating();
+  const hasText = input.value.trim().length > 0;
+  const mode = generating ? "loading" : hasText ? "send" : "here";
+  btn.disabled = generating;
+  if (mode === lastActionMode) return;
+  lastActionMode = mode;
+
+  if (mode === "loading") {
+    btn.innerHTML = ICON_SPIN;
+    btn.setAttribute("aria-label", "Generating…");
+    btn.title = "Generating…";
+  } else if (mode === "send") {
+    btn.innerHTML = ICON_SEND;
+    btn.setAttribute("aria-label", "Send");
+    btn.title = "Send";
+  } else {
+    btn.innerHTML = ICON_HERE;
+    btn.setAttribute("aria-label", "Tell me about here");
+    btn.title = "Tell me about here";
+  }
+}
+
 function renderStateUI() {
+  updateActionButton();
   const nowMs = Date.now();
   const gpsStatus = getEffectiveGpsStatus(appState, nowMs);
   const coords = appState.gps.coords;
   const trig = appState.trigger.status;
   const gate = computeTriggerGate(appState, nowMs);
-
-  // 1. GPS indicator dot & location title
-  const gpsDot = document.getElementById("gpsDot");
-  if (gpsStatus === GpsState.ACTIVE || gpsStatus === GpsState.SIMULATED) {
-    gpsDot.className = "gps-dot active";
-  } else if (gpsStatus === GpsState.ERROR || gpsStatus === GpsState.UNSUPPORTED) {
-    gpsDot.className = "gps-dot error";
-  } else {
-    gpsDot.className = "gps-dot";
-  }
 
   const nativeIdle = isNativeAndroid() && !isNativeWalkActive() && !appState.gps.simulated;
 
@@ -152,7 +177,7 @@ function renderStateUI() {
     setBadge(gpsBadge, `GPS ${age}${acc}`, "ok");
   } else if (gpsStatus === GpsState.STALE) {
     const age = formatAgeShort(appState.gps.lastFixAt, nowMs);
-    setBadge(gpsBadge, `GPS stale ${age}`, "warn");
+    setBadge(gpsBadge, `GPS stale ${age}`, "muted");
   } else if (gpsStatus === GpsState.ERROR || gpsStatus === GpsState.UNSUPPORTED) {
     setBadge(gpsBadge, "GPS err", "error");
   } else {
@@ -276,10 +301,10 @@ function bindDomEvents() {
     renderStateUI();
   });
 
-  document.getElementById("narrateBtn").addEventListener("click", () => triggerNarration("manual"));
   speedBtn.addEventListener("click", audio.cycleSpeed);
 
   document.getElementById("chatForm").addEventListener("submit", sendChat);
+  document.getElementById("chatInput").addEventListener("input", updateActionButton);
 
   // Delegated click handler for play buttons inside the message feed
   document.getElementById("feed").addEventListener("click", (event) => {
@@ -737,9 +762,7 @@ async function triggerNarration(reason = "manual") {
   if (isGenerating()) return;
   const coords = appState.gps.coords;
   if (!coords) {
-    alert(
-      "Waiting for GPS coordinates (or open 'Sim' in the top bar to test with simulated coordinates)."
-    );
+    alert("Waiting for GPS coordinates (or open Settings → Location Simulator).");
     return;
   }
 
@@ -753,9 +776,6 @@ async function triggerNarration(reason = "manual") {
     { status: GenerationState.NARRATING, startedAt: Date.now(), reason },
     "narration_start"
   );
-  const btn = document.getElementById("narrateBtn");
-  btn.disabled = true;
-  btn.innerHTML = `<span>⏳ Researching &amp; generating audio…</span>`;
 
   const reqEpoch = profileEpoch;
   try {
@@ -823,24 +843,26 @@ async function triggerNarration(reason = "manual") {
       { status: GenerationState.IDLE, startedAt: null, reason: null },
       "narration_end"
     );
-    btn.disabled = false;
-    btn.innerHTML = `<span>🎙️ Tell me about here</span>`;
   }
 }
 
 async function sendChat(event) {
   event.preventDefault();
+  if (isGenerating()) return;
   const input = document.getElementById("chatInput");
   const text = input.value.trim();
-  if (!text || isGenerating()) return;
+  if (!text) {
+    triggerNarration("manual");
+    return;
+  }
 
   input.value = "";
+  updateActionButton();
   patchSection(
     "generation",
     { status: GenerationState.CHATTING, startedAt: Date.now(), reason: "chat" },
     "chat_start"
   );
-  document.getElementById("sendBtn").disabled = true;
 
   const emptyEl = document.getElementById("emptyState");
   if (emptyEl) emptyEl.style.display = "none";
@@ -921,7 +943,6 @@ async function sendChat(event) {
       { status: GenerationState.IDLE, startedAt: null, reason: null },
       "chat_end"
     );
-    document.getElementById("sendBtn").disabled = false;
   }
 }
 
@@ -954,12 +975,12 @@ function appendMessageCard(msg, autoPlay) {
     }
 
     const playBtnHtml = msg.audio_url
-      ? `<button class="play-clip-btn" data-audio-url="${escapeHtml(msg.audio_url)}" data-title="${escapeHtml(locTitle)}" data-subtitle="${escapeHtml(msg.lens?.name || "Hear")}">▶ Play Audio</button>`
+      ? `<button class="play-clip-btn" aria-label="Play audio" title="Play audio" data-audio-url="${escapeHtml(msg.audio_url)}" data-title="${escapeHtml(locTitle)}" data-subtitle="${escapeHtml(msg.lens?.name || "Hear")}">${ICON_PLAY}</button>`
       : "";
 
     card.innerHTML = `
       <div class="msg-header">
-        <span>📍 ${escapeHtml(locTitle)}</span>
+        <span class="msg-loc">${ICON_PIN}${escapeHtml(locTitle)}</span>
         ${lensHtml}
       </div>
       <div class="msg-body">${escapeHtml(msg.text)}</div>

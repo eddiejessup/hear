@@ -16,14 +16,25 @@
   <header>
     <div class="top-row">
       <div class="brand">
-        <span id="gpsDot" class="gps-dot"></span>
+        <img src="/static/favicon.png" alt="" class="brand-icon" />
         <span>Hear</span>
-        <button type="button" id="profileBadge" class="badge clickable profile-badge" title="Switch profile or configure">Guest</button>
       </div>
       <div class="top-actions">
+        <button type="button" id="profileBadge" class="badge clickable profile-badge" title="Switch profile or configure">Guest</button>
         <button type="button" id="autoToggleBtn" class="icon-btn">Auto: OFF</button>
-        <button type="button" id="newWalkBtn" class="icon-btn" title="Archive current walk in history and start a fresh session">New Walk</button>
-        <button type="button" id="openSettingsBtn" class="icon-btn">Settings</button>
+        <button type="button" id="newWalkBtn" class="icon-btn icon-only" aria-label="New walk" title="Archive current walk in history and start a fresh session">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
+            <path d="M12 5v14M5 12h14" />
+          </svg>
+        </button>
+        <button type="button" id="openSettingsBtn" class="icon-btn icon-only" aria-label="Settings" title="Settings">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="4" y1="7" x2="20" y2="7" />
+            <line x1="4" y1="17" x2="20" y2="17" />
+            <circle cx="9" cy="7" r="2.5" fill="var(--panel-alt)" />
+            <circle cx="15" cy="17" r="2.5" fill="var(--panel-alt)" />
+          </svg>
+        </button>
       </div>
     </div>
 
@@ -38,15 +49,6 @@
       <div id="stateInspectorPanel" class="state-panel"></div>
     </div>
   </header>
-
-  <!-- Primary Action -->
-  <section class="controls-section">
-    <div class="primary-actions">
-      <button id="narrateBtn" class="narrate-btn">
-        <span>🎙️ Tell me about here</span>
-      </button>
-    </div>
-  </section>
 
   <!-- Audio Player Bar -->
   <div id="audioBar" class="audio-bar">
@@ -63,8 +65,8 @@
   <!-- Conversation Stream -->
   <main id="feed">
     <div id="emptyState" class="empty-state">
-      Walk freely or tap <strong>Tell me about here</strong>.<br /><br />
-      Double-tap <strong>Next Track</strong> on your Pixel Buds at any time to trigger a narration hands-free, or steer the agent below.
+      Walk freely or tap the target button below to hear about where you are.<br /><br />
+      Double-tap <strong>Next Track</strong> on your Pixel Buds at any time to trigger a narration hands-free, or steer below.
     </div>
   </main>
 
@@ -78,7 +80,13 @@
         placeholder="Steer or ask a follow-up"
         autocomplete="off"
       />
-      <button type="submit" id="sendBtn" class="send-btn">Send</button>
+      <button type="submit" id="sendBtn" class="send-btn action-btn" aria-label="Tell me about here" title="Tell me about here">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <circle cx="12" cy="12" r="9" />
+          <circle cx="12" cy="12" r="5" />
+          <circle cx="12" cy="12" r="1.8" fill="currentColor" stroke="none" />
+        </svg>
+      </button>
     </form>
   </footer>
 
@@ -190,7 +198,7 @@
 
       <div id="configActionError" class="inline-error" role="alert"></div>
       <div id="configActions" class="config-actions">
-        <button type="button" id="saveConfigBtn" class="narrate-btn">Save Profile Config</button>
+        <button type="button" id="saveConfigBtn" class="send-btn" style="flex: 1;">Save Profile Config</button>
         <button type="button" id="resetConfigBtn" class="icon-btn">Reset to Server Default</button>
       </div>
 

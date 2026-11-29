@@ -132,27 +132,18 @@ export function installNativeEventHandler({
 
       if (typeof ev.isGenerating === "boolean" && ev.isGenerating !== nativeWasGenerating) {
         nativeWasGenerating = ev.isGenerating;
-        const narrateBtn = document.getElementById("narrateBtn");
         if (ev.isGenerating && state.generation.status === GenerationState.IDLE) {
           patchSection(
             "generation",
             { status: GenerationState.NARRATING, startedAt: Date.now(), reason: "native" },
             "native_generation_start"
           );
-          if (narrateBtn) {
-            narrateBtn.disabled = true;
-            narrateBtn.innerHTML = `<span>⏳ Researching &amp; generating audio…</span>`;
-          }
         } else if (!ev.isGenerating && state.generation.reason === "native") {
           patchSection(
             "generation",
             { status: GenerationState.IDLE, startedAt: null, reason: null },
             "native_generation_end"
           );
-          if (narrateBtn) {
-            narrateBtn.disabled = false;
-            narrateBtn.innerHTML = `<span>🎙️ Tell me about here</span>`;
-          }
         }
       }
 
