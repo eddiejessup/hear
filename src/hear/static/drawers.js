@@ -9,6 +9,86 @@ import {
   setTopLevelState,
 } from "./state.js";
 
+function isValidLatLon(lat, lon) {
+  return (
+    Number.isFinite(lat) &&
+    Number.isFinite(lon) &&
+    lat >= -90 &&
+    lat <= 90 &&
+    lon >= -180 &&
+    lon <= 180
+  );
+}
+
+function parseStrictNumber(raw) {
+  if (typeof raw !== "string") return Number.NaN;
+  if (!/^\s*[+-]?\d+(?:\.\d+)?\s*$/.test(raw)) return Number.NaN;
+  return Number.parseFloat(raw);
+}
+
+function parseDirectCoords(raw) {
+  const text = String(raw || "").trim();
+  if (!text) return null;
+
+  // 1. Plain "lat, lon" or "lat lon"
+  const plain = text.match(/^\s*([+-]?\d+(?:\.\d+)?)\s*[\s,]\s*([+-]?\d+(?:\.\d+)?)\s*$/);
+  if (plain) {
+    const lat = Number.parseFloat(plain[1]);
+    const lon = Number.parseFloat(plain[2]);
+    if (isValidLatLon(lat, lon)) return { lat, lon };
+  }
+
+  // 2. Google Maps exact pin "!3d<lat>!4d<lon>"
+  const pin = text.match(/!3d([+-]?\d+(?:\.\d+)?)!4d([+-]?\d+(?:\.\d+)?)/);
+  if (pin) {
+    const lat = Number.parseFloat(pin[1]);
+    const lon = Number.parseFloat(pin[2]);
+    if (isValidLatLon(lat, lon)) return { lat, lon };
+  }
+
+  // 3. Google Maps "@lat,lon"
+  const atCoords = text.match(/@([+-]?\d+(?:\.\d+)?),([+-]?\d+(?:\.\d+)?)/);
+  if (atCoords) {
+    const lat = Number.parseFloat(atCoords[1]);
+    const lon = Number.parseFloat(atCoords[2]);
+    if (isValidLatLon(lat, lon)) return { lat, lon };
+  }
+
+  // 4. OpenStreetMap "#map=zoom/lat/lon"
+  const osmHash = text.match(/#map=\d+(?:\.\d+)?\/([+-]?\d+(?:\.\d+)?)\/([+-]?\d+(?:\.\d+)?)/);
+  if (osmHash) {
+    const lat = Number.parseFloat(osmHash[1]);
+    const lon = Number.parseFloat(osmHash[2]);
+    if (isValidLatLon(lat, lon)) return { lat, lon };
+  }
+
+  // 5. URL query params: q=lat,lon | ll=lat,lon | query=lat,lon | mlat=...&mlon=...
+  try {
+    const url = new URL(text);
+    const mlat = url.searchParams.get("mlat");
+    const mlon = url.searchParams.get("mlon");
+    if (mlat !== null && mlon !== null) {
+      const lat = parseStrictNumber(mlat);
+      const lon = parseStrictNumber(mlon);
+      if (isValidLatLon(lat, lon)) return { lat, lon };
+    }
+    for (const key of ["q", "ll", "query", "center"]) {
+      const val = url.searchParams.get(key);
+      if (!val) continue;
+      const m = val.match(/^\s*([+-]?\d+(?:\.\d+)?)\s*,\s*([+-]?\d+(?:\.\d+)?)\s*$/);
+      if (m) {
+        const lat = Number.parseFloat(m[1]);
+        const lon = Number.parseFloat(m[2]);
+        if (isValidLatLon(lat, lon)) return { lat, lon };
+      }
+    }
+  } catch {
+    // Not a URL — fall through to place search
+  }
+
+  return null;
+}
+
 function setSelectValuePreservingCustom(selectEl, value, fallback) {
   const resolved = value || fallback;
   if (resolved && !Array.from(selectEl.options).some((opt) => opt.value === resolved)) {
@@ -157,6 +237,7 @@ export function createDrawersController({
     renderProfileDropdown();
     setProfileCreateError("");
     setConfigActionError("");
+    clearSimSearch();
 
     const editable = Boolean(state.configEditable && state.activeProfile);
     const hasCustom = Boolean(state.hasCustomConfig);
@@ -214,10 +295,18 @@ export function createDrawersController({
     renderConfigLenses(state.currentConfig.lenses || []);
   }
 
+  const SIM_SEARCH_BTN_LABEL = "Go";
+  let simSearchAbortController = null;
+
   function applySimCoords() {
-    const lat = parseFloat(document.getElementById("simLat").value);
-    const lon = parseFloat(document.getElementById("simLon").value);
-    if (Number.isNaN(lat) || Number.isNaN(lon)) return;
+    const lat = Number.parseFloat(document.getElementById("simLat").value);
+    const lon = Number.parseFloat(document.getElementById("simLon").value);
+    if (!isValidLatLon(lat, lon)) {
+      setSimSearchError("Coordinates must be between -90..90 lat and -180..180 lon.");
+      return;
+    }
+    cancelSimSearch();
+    setSimSearchError("");
     patchSection(
       "gps",
       {
@@ -231,6 +320,132 @@ export function createDrawersController({
     );
     sendPing(false);
     closeConfigDrawer();
+  }
+
+  function cancelSimSearch() {
+    if (simSearchAbortController) {
+      simSearchAbortController.abort();
+      simSearchAbortController = null;
+    }
+    const btn = document.getElementById("simSearchBtn");
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = SIM_SEARCH_BTN_LABEL;
+    }
+  }
+
+  function setSimSearchError(message = "") {
+    const el = document.getElementById("simSearchError");
+    if (!el) return;
+    el.textContent = message;
+    el.classList.toggle("visible", Boolean(message));
+  }
+
+  function clearSimSearchResults() {
+    const container = document.getElementById("simSearchResults");
+    if (!container) return;
+    container.innerHTML = "";
+    container.classList.remove("visible");
+  }
+
+  function clearSimSearch() {
+    cancelSimSearch();
+    setSimSearchError("");
+    clearSimSearchResults();
+  }
+
+  function renderSimSearchResults(results) {
+    const container = document.getElementById("simSearchResults");
+    if (!container) return;
+    container.innerHTML = "";
+    if (!results.length) {
+      container.classList.remove("visible");
+      return;
+    }
+    for (const item of results) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "sim-search-result";
+      const labelEl = document.createElement("span");
+      labelEl.className = "sim-result-label";
+      labelEl.textContent = item.label || `${item.lat}, ${item.lon}`;
+      btn.appendChild(labelEl);
+      if (item.detail) {
+        const detailEl = document.createElement("span");
+        detailEl.className = "sim-result-detail";
+        detailEl.textContent = item.detail;
+        btn.appendChild(detailEl);
+      }
+      btn.addEventListener("click", () => {
+        clearSimSearch();
+        setSimPreset(item.lat, item.lon);
+      });
+      container.appendChild(btn);
+    }
+    container.classList.add("visible");
+  }
+
+  async function searchSimPlace() {
+    const input = document.getElementById("simPlaceInput");
+    const btn = document.getElementById("simSearchBtn");
+    if (!input || !btn) return;
+    const raw = input.value.trim();
+    cancelSimSearch();
+    setSimSearchError("");
+    if (!raw) {
+      clearSimSearchResults();
+      return;
+    }
+
+    const direct = parseDirectCoords(raw);
+    if (direct) {
+      clearSimSearchResults();
+      setSimPreset(Number(direct.lat.toFixed(5)), Number(direct.lon.toFixed(5)));
+      return;
+    }
+
+    if (/^https?:\/\//i.test(raw)) {
+      clearSimSearchResults();
+      setSimSearchError(
+        "Couldn't extract coordinates from that link — open it in Maps and paste the full URL or coordinates."
+      );
+      return;
+    }
+
+    const controller = new AbortController();
+    simSearchAbortController = controller;
+    btn.disabled = true;
+    btn.textContent = "…";
+    try {
+      const res = await apiFetch(`/api/geo/search?q=${encodeURIComponent(raw)}&limit=5`, {
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted || simSearchAbortController !== controller) return;
+      const data = await res.json().catch(() => ({}));
+      if (controller.signal.aborted || simSearchAbortController !== controller) return;
+      if (!res.ok) {
+        clearSimSearchResults();
+        setSimSearchError(formatApiErrorDetail(data, `Search failed (HTTP ${res.status}).`));
+        return;
+      }
+      const results = Array.isArray(data.results) ? data.results : [];
+      if (!results.length) {
+        clearSimSearchResults();
+        setSimSearchError("No matching places found.");
+        return;
+      }
+      renderSimSearchResults(results);
+    } catch (err) {
+      if (err?.name === "AbortError" || controller.signal.aborted) return;
+      clearSimSearchResults();
+      setSimSearchError(err?.message || "Network error while searching places.");
+    } finally {
+      if (simSearchAbortController === controller) {
+        simSearchAbortController = null;
+        btn.disabled = false;
+        btn.textContent = SIM_SEARCH_BTN_LABEL;
+      }
+    }
   }
 
   function setSimPreset(lat, lon) {
@@ -399,6 +614,7 @@ export function createDrawersController({
   }
 
   function closeConfigDrawer() {
+    cancelSimSearch();
     document.getElementById("configBackdrop").classList.remove("open");
   }
 
@@ -546,6 +762,8 @@ export function createDrawersController({
 
   return {
     setSimPreset,
+    searchSimPlace,
+    clearSimSearch,
     applySimCoords,
     nudgeSim,
     resumeRealGps,

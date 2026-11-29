@@ -217,20 +217,21 @@
 
       <hr style="border: none; border-top: 1px solid var(--border); width: 100%;" />
       <div class="field-group">
-        <label>Location Simulator</label>
+        <label for="simPlaceInput">Location Simulator</label>
         <div style="font-size: 0.82rem; color: var(--muted);">
-          Use simulated coordinates to test at your desk, or nudge your position by 150m to test auto-triggering.
+          Search a place, street, postcode, or paste a Maps link / coordinates to teleport, then walk 150m in any direction.
         </div>
-      </div>
-      <div class="field-row">
-        <div class="field-group">
-          <label>Latitude</label>
-          <input type="number" step="0.00001" id="simLat" placeholder="51.5142" />
+        <div class="inline-action-row">
+          <input
+            type="text"
+            id="simPlaceInput"
+            placeholder="e.g. Fleet Street, SW1A 1AA, or Maps URL"
+            autocomplete="off"
+          />
+          <button type="button" id="simSearchBtn" class="send-btn">Go</button>
         </div>
-        <div class="field-group">
-          <label>Longitude</label>
-          <input type="number" step="0.00001" id="simLon" placeholder="-0.0885" />
-        </div>
+        <div id="simSearchError" class="inline-error" role="alert"></div>
+        <div id="simSearchResults" class="sim-search-results"></div>
       </div>
       <div style="display: flex; flex-wrap: wrap; gap: 6px;">
         <button type="button" class="icon-btn" data-sim-preset="51.5142,-0.0885">London (Cornhill)</button>
@@ -238,12 +239,29 @@
         <button type="button" class="icon-btn" data-sim-preset="40.7145,-73.9988">NYC (Chatham Sq)</button>
         <button type="button" class="icon-btn" data-sim-preset="41.8955,12.4768">Rome (Campo de' Fiori)</button>
       </div>
-      <div style="display: flex; gap: 8px; flex-wrap: wrap;">
-        <button type="button" id="applySimBtn" class="send-btn">Teleport Here</button>
-        <button type="button" id="nudgeNorthBtn" class="icon-btn">Walk 150m North ↑</button>
-        <button type="button" id="nudgeEastBtn" class="icon-btn">Walk 150m East →</button>
-        <button type="button" id="resumeGpsBtn" class="icon-btn">Use Real Phone GPS</button>
+      <div class="sim-nudge-row">
+        <button type="button" id="nudgeNorthBtn" class="icon-btn">↑ N 150m</button>
+        <button type="button" id="nudgeSouthBtn" class="icon-btn">↓ S 150m</button>
+        <button type="button" id="nudgeWestBtn" class="icon-btn">← W 150m</button>
+        <button type="button" id="nudgeEastBtn" class="icon-btn">→ E 150m</button>
+        <button type="button" id="resumeGpsBtn" class="icon-btn">Use Real GPS</button>
       </div>
+      <details class="sim-coords-details">
+        <summary>Exact Coordinates</summary>
+        <div class="field-row" style="margin-top: 8px;">
+          <div class="field-group">
+            <label for="simLat">Latitude</label>
+            <input type="number" step="any" min="-90" max="90" id="simLat" placeholder="51.5142" />
+          </div>
+          <div class="field-group">
+            <label for="simLon">Longitude</label>
+            <input type="number" step="any" min="-180" max="180" id="simLon" placeholder="-0.0885" />
+          </div>
+        </div>
+        <div style="margin-top: 8px;">
+          <button type="button" id="applySimBtn" class="icon-btn">Teleport to Coordinates</button>
+        </div>
+      </details>
 
       <hr style="border: none; border-top: 1px solid var(--border); width: 100%;" />
       <div class="field-group">

@@ -16,9 +16,11 @@ from starlette.types import Message
 from hear.app import build_container, create_app
 from hear.auth import EnvReader
 from hear.gemini import pcm_to_wav_bytes
+from hear.geo import GeoSearchUnavailableError
 from hear.models.config import AppConfig
 from hear.models.events import BackendEventType, EventLevel, EventSource
 from hear.models.gemini import GeminiTextResult
+from hear.models.geo import PlaceSearchResult
 from hear.models.session import AssistantMessage
 from hear.paths import AppPaths
 from hear.testing import make_geo, make_test_app
@@ -720,3 +722,45 @@ async def test_narrate_sse_client_disconnect_still_persists_turn(tmp_path: Path)
         assert saved_msg.text == "Detached narration text."
         assert saved_msg.audio_url == "/api/audio/detached.ogg"
         container.db.close()
+
+
+def test_geo_search_endpoint(tmp_path: Path) -> None:
+    container = build_container(
+        data_dir=tmp_path,
+        config_path=tmp_path / "config.yaml",
+        env=EnvReader(environ={}),
+        allow_unauthenticated=True,
+    )
+    fake_results = [
+        PlaceSearchResult(
+            lat=51.514123,
+            lon=-0.107235,
+            label="Fleet Street",
+            detail="Temple, City of London, UK",
+        )
+    ]
+    mock_search = AsyncMock(return_value=fake_results)
+    with patch.object(container.geo, "search_places", mock_search):
+        test_app = create_app(container=container, configure_logs=False)
+        with TestClient(test_app) as client:
+            assert client.get("/api/geo/search", params={"q": ""}).status_code == 422
+            assert client.get("/api/geo/search", params={"q": "x", "limit": 0}).status_code == 422
+            assert client.get("/api/geo/search", params={"q": "x", "limit": 9}).status_code == 422
+
+            resp = client.get("/api/geo/search", params={"q": "Fleet Street", "limit": 3})
+            assert resp.status_code == 200
+            mock_search.assert_awaited_once_with("Fleet Street", limit=3)
+            body = resp.json()
+            assert body["results"] == [
+                {
+                    "lat": 51.514123,
+                    "lon": -0.107235,
+                    "label": "Fleet Street",
+                    "detail": "Temple, City of London, UK",
+                }
+            ]
+
+            mock_search.side_effect = GeoSearchUnavailableError("Upstream unavailable")
+            r_err = client.get("/api/geo/search", params={"q": "Soho"})
+            assert r_err.status_code == 503
+            assert "Upstream unavailable" in r_err.json()["detail"]

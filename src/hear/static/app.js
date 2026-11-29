@@ -315,6 +315,15 @@ function bindDomEvents() {
   });
 
   // Simulator controls inside Settings drawer
+  document.getElementById("simSearchBtn").addEventListener("click", drawers.searchSimPlace);
+  const simPlaceInput = document.getElementById("simPlaceInput");
+  simPlaceInput.addEventListener("input", drawers.clearSimSearch);
+  simPlaceInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      drawers.searchSimPlace();
+    }
+  });
   document.querySelectorAll("[data-sim-preset]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const [lat, lon] = btn.dataset.simPreset.split(",").map(Number);
@@ -325,6 +334,12 @@ function bindDomEvents() {
   document
     .getElementById("nudgeNorthBtn")
     .addEventListener("click", () => drawers.nudgeSim(150, 0));
+  document
+    .getElementById("nudgeSouthBtn")
+    .addEventListener("click", () => drawers.nudgeSim(-150, 0));
+  document
+    .getElementById("nudgeWestBtn")
+    .addEventListener("click", () => drawers.nudgeSim(0, -150));
   document.getElementById("nudgeEastBtn").addEventListener("click", () => drawers.nudgeSim(0, 150));
   document.getElementById("resumeGpsBtn").addEventListener("click", drawers.resumeRealGps);
 

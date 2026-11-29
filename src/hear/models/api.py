@@ -6,6 +6,7 @@ from pydantic import Field, field_validator
 from hear.models.common import HearModel
 from hear.models.config import AppConfig
 from hear.models.events import EventLevel
+from hear.models.geo import PlaceSearchResult
 from hear.models.session import (
     AssistantMessage,
     CurrentLocation,
@@ -159,3 +160,7 @@ class ClientEventsRequest(HearModel):
 
 class ClientEventsResponse(HearModel):
     accepted: int
+
+
+class GeoSearchResponse(HearModel):
+    results: list[PlaceSearchResult]

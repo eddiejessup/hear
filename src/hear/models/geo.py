@@ -9,3 +9,10 @@ class GeoContext(HearModel):
     road: str
     neighborhood: str
     city: str
+
+
+class PlaceSearchResult(HearModel):
+    lat: float
+    lon: float
+    label: str
+    detail: str

@@ -9,11 +9,17 @@ import httpx
 from hear.http_client import ManagedAsyncClient
 from hear.logging_utils import EventLogger, get_logger
 from hear.models.events import BackendEventType, EventLevel
-from hear.models.geo import GeoContext
+from hear.models.geo import GeoContext, PlaceSearchResult
 
 _USER_AGENT = "HearWalkingCompanion/0.1 (personal-history-agent)"
 _NOMINATIM_FAILURE_BACKOFF_SECONDS = 15.0
+_SEARCH_CACHE_TTL_SECONDS = 300.0
+_SEARCH_CACHE_MAX_ENTRIES = 32
 logger = get_logger(__name__)
+
+
+class GeoSearchUnavailableError(RuntimeError):
+    """Raised when upstream Nominatim place search fails or is in backoff."""
 
 
 def haversine_meters(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -118,6 +124,7 @@ class GeoService:
             headers={"User-Agent": _USER_AGENT},
         )
         self._nominatim_backoff_until: float = 0.0
+        self._search_cache: dict[tuple[str, int], tuple[float, list[PlaceSearchResult]]] = {}
 
     def _get_client(self) -> httpx.AsyncClient:
         return self._http.get()
@@ -246,3 +253,122 @@ class GeoService:
         if nom_ok:
             return self.cache.set(lat, lon, result)
         return result
+
+    async def search_places(self, query: str, *, limit: int = 5) -> list[PlaceSearchResult]:
+        """Forward-geocode a place name, street, or postcode via Nominatim."""
+        cleaned = query.strip()
+        if not cleaned:
+            return []
+
+        capped_limit = max(1, min(limit, 8))
+        now = time.time()
+        cache_key = (cleaned.lower(), capped_limit)
+        cached = self._search_cache.get(cache_key)
+        if cached is not None:
+            cached_ts, cached_results = cached
+            if (now - cached_ts) < _SEARCH_CACHE_TTL_SECONDS:
+                return list(cached_results)
+            self._search_cache.pop(cache_key, None)
+
+        if now < self._nominatim_backoff_until:
+            logger.debug("geo_nominatim_search_backoff_skipped")
+            raise GeoSearchUnavailableError(
+                "Place search is temporarily unavailable; please retry in a moment."
+            )
+
+        client = self._get_client()
+        t0 = time.monotonic()
+        ok = False
+        results: list[PlaceSearchResult] = []
+        try:
+            resp = await client.get(
+                "https://nominatim.openstreetmap.org/search",
+                params={
+                    "format": "jsonv2",
+                    "q": cleaned,
+                    "limit": str(capped_limit),
+                },
+                timeout=6.0,
+            )
+            latency_ms = int((time.monotonic() - t0) * 1000)
+            if resp.status_code == 200:
+                raw_items = resp.json()
+                if isinstance(raw_items, list):
+                    ok = True
+                    for item in raw_items:
+                        if not isinstance(item, dict):
+                            continue
+                        try:
+                            lat = float(item["lat"])
+                            lon = float(item["lon"])
+                        except KeyError, TypeError, ValueError:
+                            continue
+                        if not (
+                            math.isfinite(lat)
+                            and math.isfinite(lon)
+                            and -90.0 <= lat <= 90.0
+                            and -180.0 <= lon <= 180.0
+                        ):
+                            continue
+                        display_name = str(item.get("display_name") or "").strip()
+                        raw_name = str(item.get("name") or "").strip()
+                        parts = [p.strip() for p in display_name.split(",") if p.strip()]
+                        label = raw_name or (parts[0] if parts else f"{lat:.5f}, {lon:.5f}")
+                        if parts and parts[0].lower() == label.lower():
+                            detail = ", ".join(parts[1:])
+                        else:
+                            detail = display_name
+                        results.append(
+                            PlaceSearchResult(
+                                lat=round(lat, 6),
+                                lon=round(lon, 6),
+                                label=label,
+                                detail=detail,
+                            )
+                        )
+                    await self._events.log_async(
+                        BackendEventType.GEO_NOMINATIM_OK,
+                        level=EventLevel.DEBUG,
+                        persist=False,
+                        latency_ms=latency_ms,
+                        query=cleaned[:120],
+                        result_count=len(results),
+                    )
+                else:
+                    await self._events.log_async(
+                        BackendEventType.GEO_NOMINATIM_ERROR,
+                        level=EventLevel.WARN,
+                        error="unexpected_payload",
+                        latency_ms=latency_ms,
+                        query=cleaned[:120],
+                    )
+            else:
+                await self._events.log_async(
+                    BackendEventType.GEO_NOMINATIM_ERROR,
+                    level=EventLevel.WARN,
+                    status_code=resp.status_code,
+                    latency_ms=latency_ms,
+                    query=cleaned[:120],
+                )
+        except (httpx.HTTPError, ValueError) as exc:
+            latency_ms = int((time.monotonic() - t0) * 1000)
+            await self._events.log_async(
+                BackendEventType.GEO_NOMINATIM_ERROR,
+                level=EventLevel.WARN,
+                error=str(exc),
+                error_type=type(exc).__name__,
+                latency_ms=latency_ms,
+                query=cleaned[:120],
+            )
+
+        if not ok:
+            self._nominatim_backoff_until = time.time() + _NOMINATIM_FAILURE_BACKOFF_SECONDS
+            raise GeoSearchUnavailableError(
+                "Place search is temporarily unavailable; please retry in a moment."
+            )
+
+        self._search_cache[cache_key] = (time.time(), list(results))
+        if len(self._search_cache) > _SEARCH_CACHE_MAX_ENTRIES:
+            oldest_key = min(self._search_cache, key=lambda k: self._search_cache[k][0])
+            self._search_cache.pop(oldest_key, None)
+        return results

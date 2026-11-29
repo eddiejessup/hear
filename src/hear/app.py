@@ -12,7 +12,7 @@ from typing import Any
 from urllib.parse import unquote
 
 import uvicorn
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -30,7 +30,7 @@ from hear.db import (
 )
 from hear.debug import RuntimeDebugProvider
 from hear.gemini import GeminiClient
-from hear.geo import GeoService
+from hear.geo import GeoSearchUnavailableError, GeoService
 from hear.logging_utils import (
     EventLogger,
     bind_event_context,
@@ -45,6 +45,7 @@ from hear.models.api import (
     ClientEventsResponse,
     ConfigResponse,
     CreateProfileRequest,
+    GeoSearchResponse,
     NarrateRequest,
     NarrateResponse,
     PingRequest,
@@ -482,6 +483,17 @@ def create_app(
         if not favicon_file.exists():
             raise HTTPException(status_code=404, detail="Favicon not found")
         return FileResponse(favicon_file, media_type="image/png")
+
+    @app.get("/api/geo/search")
+    async def search_places(
+        q: str = Query(min_length=1, max_length=200),
+        limit: int = Query(default=5, ge=1, le=8),
+    ) -> GeoSearchResponse:
+        try:
+            results = await c.geo.search_places(q, limit=limit)
+        except GeoSearchUnavailableError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        return GeoSearchResponse(results=results)
 
     @app.get("/api/profiles")
     async def list_profiles() -> ProfilesResponse:

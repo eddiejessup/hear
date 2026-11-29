@@ -6,7 +6,13 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-from hear.geo import GeoCache, GeoService, compass_bearing_label, haversine_meters
+from hear.geo import (
+    GeoCache,
+    GeoSearchUnavailableError,
+    GeoService,
+    compass_bearing_label,
+    haversine_meters,
+)
 from hear.testing import make_geo
 
 
@@ -95,3 +101,61 @@ def test_nominatim_failure_backoff() -> None:
     res2 = asyncio.run(geo.fetch_nominatim(51.5142, -0.0885))
     assert not res2[5]
     assert mock_client.get.call_count == 1
+
+
+def test_search_places_parses_nominatim_results_and_handles_errors() -> None:
+    mock_client = AsyncMock(spec=httpx.AsyncClient)
+    mock_client.get.return_value = httpx.Response(
+        200,
+        json=[
+            {
+                "lat": "51.5141234",
+                "lon": "-0.1072345",
+                "name": "Fleet Street",
+                "display_name": "Fleet Street, Temple, City of London, Greater London, UK",
+            },
+            {
+                "lat": "not-a-number",
+                "lon": "0.0",
+                "display_name": "Bad row",
+            },
+            {
+                "lat": "95.0",
+                "lon": "0.0",
+                "display_name": "Out of bounds",
+            },
+        ],
+    )
+    geo = GeoService(http_client=mock_client)
+
+    assert asyncio.run(geo.search_places("   ")) == []
+    assert mock_client.get.call_count == 0
+
+    results = asyncio.run(geo.search_places("Fleet Street, London", limit=5))
+    assert len(results) == 1
+    assert results[0].lat == 51.514123
+    assert results[0].lon == -0.107234
+    assert results[0].label == "Fleet Street"
+    assert results[0].detail == "Temple, City of London, Greater London, UK"
+    assert mock_client.get.call_count == 1
+
+    # Repeated identical search uses TTL cache without another HTTP call
+    cached_results = asyncio.run(geo.search_places("  fleet street, london ", limit=5))
+    assert cached_results == results
+    assert mock_client.get.call_count == 1
+
+    # Error raises GeoSearchUnavailableError and enters backoff
+    mock_client.get.side_effect = httpx.ConnectError("Connection refused")
+    with pytest.raises(GeoSearchUnavailableError):
+        asyncio.run(geo.search_places("Soho"))
+    calls_after_err = mock_client.get.call_count
+    with pytest.raises(GeoSearchUnavailableError):
+        asyncio.run(geo.search_places("Soho"))
+    assert mock_client.get.call_count == calls_after_err
+
+    # Non-list 200 payload is treated as an upstream error
+    geo2 = GeoService(http_client=mock_client)
+    mock_client.get.side_effect = None
+    mock_client.get.return_value = httpx.Response(200, json={"error": "rate limited"})
+    with pytest.raises(GeoSearchUnavailableError):
+        asyncio.run(geo2.search_places("Camden"))
