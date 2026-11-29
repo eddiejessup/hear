@@ -7,16 +7,17 @@ from pathlib import Path
 from hear.auth import EnvReader
 
 PACKAGE_DIR = Path(__file__).parent.resolve()
-PROJECT_ROOT = PACKAGE_DIR.parent.parent.resolve()
 
 
 def resolve_data_dir(
     raw: Path | str | None = None,
     *,
-    project_root: Path = PROJECT_ROOT,
+    project_root: Path | None = None,
     env: EnvReader | None = None,
 ) -> Path:
-    resolved_root = project_root.expanduser().resolve()
+    resolved_root = (
+        (project_root if project_root is not None else Path.cwd()).expanduser().resolve()
+    )
     if isinstance(raw, Path):
         return raw.expanduser().resolve()
     if raw is None:
@@ -35,7 +36,7 @@ def resolve_data_dir(
 @dataclass(frozen=True)
 class AppPaths:
     project_root: Path
-    config_path: Path
+    config_path: Path | None
     static_dir: Path
     data_dir: Path
 
@@ -45,15 +46,17 @@ class AppPaths:
         *,
         data_dir: Path | str | None = None,
         config_path: Path | str | None = None,
-        project_root: Path = PROJECT_ROOT,
+        project_root: Path | None = None,
         static_dir: Path = PACKAGE_DIR / "static",
         env: EnvReader | None = None,
     ) -> AppPaths:
-        resolved_root = project_root.expanduser().resolve()
+        resolved_root = (
+            (project_root if project_root is not None else Path.cwd()).expanduser().resolve()
+        )
         resolved_static = static_dir.expanduser().resolve()
         resolved_data = resolve_data_dir(data_dir, project_root=resolved_root, env=env)
         if isinstance(config_path, Path):
-            resolved_config = config_path.expanduser().resolve()
+            resolved_config: Path | None = config_path.expanduser().resolve()
         elif config_path is not None and config_path.strip():
             resolved_config = Path(config_path.strip()).expanduser().resolve()
         else:
@@ -65,9 +68,8 @@ class AppPaths:
             if env_cfg:
                 resolved_config = Path(env_cfg).expanduser().resolve()
             else:
-                root_cfg = resolved_root / "config.yaml"
-                cwd_cfg = Path.cwd().resolve() / "config.yaml"
-                resolved_config = root_cfg if root_cfg.exists() or not cwd_cfg.exists() else cwd_cfg
+                cwd_cfg = resolved_root / "config.yaml"
+                resolved_config = cwd_cfg if cwd_cfg.exists() else None
         return cls(
             project_root=resolved_root,
             config_path=resolved_config,

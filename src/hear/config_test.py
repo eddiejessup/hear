@@ -94,3 +94,10 @@ def test_config_models_ignore_legacy_unknown_keys(tmp_path: Path, db_store: Hear
     assert loaded.system_prompt == "Saved Legacy"
     assert loaded.triggers.min_distance_meters == 200.0
     assert "legacy_root" not in loaded.model_dump()
+
+
+def test_config_manager_loads_bundled_default_when_path_is_none() -> None:
+    mgr = ConfigManager(None)
+    cfg = mgr.get_default()
+    assert cfg.system_prompt
+    assert len(cfg.lenses) > 0

@@ -56,7 +56,7 @@ from hear.models.api import (
 from hear.models.config import AppConfig
 from hear.models.events import BackendEventType, EventLevel, EventSource
 from hear.models.session import CurrentLocation
-from hear.paths import PROJECT_ROOT, AppPaths
+from hear.paths import AppPaths
 from hear.session import (
     SessionBusyError,
     SessionManager,
@@ -109,7 +109,9 @@ def build_container(
         resolved_paths = paths
         resolved_env = env if env is not None else EnvReader(dotenv_path=resolved_paths.dotenv_path)
     else:
-        resolved_env = env if env is not None else EnvReader(dotenv_path=PROJECT_ROOT / ".env")
+        resolved_env = (
+            env if env is not None else EnvReader(dotenv_path=Path.cwd().resolve() / ".env")
+        )
         resolved_paths = AppPaths.from_env(
             data_dir=data_dir,
             config_path=config_path,

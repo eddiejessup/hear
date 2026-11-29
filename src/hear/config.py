@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib.resources
 import logging
 import sqlite3
 import threading
@@ -14,10 +15,25 @@ from hear.models.config import AppConfig
 logger = logging.getLogger(__name__)
 
 
-class ConfigManager:
-    """Read-only hot-reloading loader for config.yaml defaults with SQLite profile overrides."""
+def _load_bundled_default_config() -> AppConfig:
+    """Load default_config.yaml bundled inside the hear package."""
+    try:
+        raw = (
+            importlib.resources.files("hear")
+            .joinpath("default_config.yaml")
+            .read_text(encoding="utf-8")
+        )
+        loaded = yaml.safe_load(raw)
+        return AppConfig.model_validate(loaded) if isinstance(loaded, dict) else AppConfig()
+    except (OSError, FileNotFoundError, yaml.YAMLError, ValidationError) as exc:
+        logger.warning("Failed to load bundled default_config.yaml: %s", exc)
+        return AppConfig()
 
-    def __init__(self, path: Path, store: HearDB | None = None) -> None:
+
+class ConfigManager:
+    """Read-only hot-reloading loader for config.yaml overrides with bundled package defaults."""
+
+    def __init__(self, path: Path | None = None, store: HearDB | None = None) -> None:
         self.path = path
         self._store = store
         self._lock = threading.RLock()
@@ -25,13 +41,15 @@ class ConfigManager:
         self._mtime: float = 0.0
 
     def _safe_mtime(self) -> float:
+        if self.path is None:
+            return 0.0
         try:
             return self.path.stat().st_mtime
         except OSError:
             return 0.0
 
     def _load_file_config(self) -> tuple[AppConfig, float]:
-        if not self.path.exists():
+        if self.path is None or not self.path.exists():
             return AppConfig(), 0.0
         mtime = self.path.stat().st_mtime
         with open(self.path, encoding="utf-8") as f:
@@ -40,8 +58,13 @@ class ConfigManager:
         return cfg, mtime
 
     def get_default(self) -> AppConfig:
-        """Return the deploy-time server default configuration from config.yaml."""
+        """Return the deploy-time server default configuration."""
         with self._lock:
+            if self.path is None:
+                if self._cache is None:
+                    self._cache = _load_bundled_default_config()
+                return self._cache
+
             file_mtime = self._safe_mtime()
             if file_mtime == 0.0 and not self.path.exists():
                 if self._cache is None:

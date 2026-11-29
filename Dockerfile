@@ -7,8 +7,7 @@ ENV UV_COMPILE_BYTECODE=1 \
     HOST=0.0.0.0 \
     PORT=8080 \
     HEAR_NO_RELOAD=1 \
-    HEAR_DATA_DIR=/data \
-    HEAR_CONFIG_PATH=/app/config.yaml
+    HEAR_DATA_DIR=/data
 
 # hadolint ignore=DL3008
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
@@ -22,7 +21,6 @@ RUN uv sync --frozen --no-dev --no-install-project --python 3.15
 COPY src ./src
 RUN uv sync --frozen --no-dev --no-editable --python 3.15
 
-COPY config.yaml ./
 COPY deploy/litestream.yml /etc/litestream.yml
 COPY deploy/entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod +x /usr/local/bin/entrypoint.sh && mkdir -p /data
