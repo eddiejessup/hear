@@ -2,7 +2,7 @@ gemini:
   model: gemini-4-hydrogen
   thinking_level: medium
   enable_google_search: true
-  tts_model: gemini-3.8-flash-tts
+  tts_model: gemini-3.8-flash-lite-tts
   tts_voice: Charon
   tts_style_prompt: sharp, dryly engaging essayist, historian, and urban observer, calm and measured outdoor walking podcast
     pace, never overly chipper or like a tourist brochure

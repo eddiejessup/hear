@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import json
 import re
 import time
 from pathlib import Path
@@ -7,13 +9,17 @@ from typing import Any
 from unittest.mock import AsyncMock, patch
 from urllib.parse import quote
 
+import pytest
 from fastapi.testclient import TestClient
+from starlette.types import Message
 
 from hear.app import build_container, create_app
 from hear.auth import EnvReader
 from hear.gemini import pcm_to_wav_bytes
 from hear.models.config import AppConfig
 from hear.models.events import BackendEventType, EventLevel, EventSource
+from hear.models.gemini import GeminiTextResult
+from hear.models.session import AssistantMessage
 from hear.paths import AppPaths
 from hear.testing import make_geo, make_test_app
 
@@ -477,3 +483,240 @@ def test_static_frontend_dom_ids_and_imports_integrity() -> None:
             assert dom_id in html_ids, (
                 f"Missing DOM id='{dom_id}' in index.html (referenced by {js_file.name})"
             )
+
+
+def _parse_sse_events(body: str) -> list[dict[str, Any]]:
+    events: list[dict[str, Any]] = []
+    for block in body.split("\n\n"):
+        data_lines = [line[5:].lstrip() for line in block.splitlines() if line.startswith("data:")]
+        if data_lines:
+            events.append(json.loads("\n".join(data_lines)))
+    return events
+
+
+def test_narrate_and_chat_sse_streaming_and_json_compat(tmp_path: Path) -> None:
+    container = build_container(
+        data_dir=tmp_path,
+        config_path=tmp_path / "config.yaml",
+        env=EnvReader(environ={}),
+        allow_unauthenticated=True,
+    )
+    fake_text = GeminiTextResult(
+        text="LENS: architecture\n\nA long historical story about this corner. " * 20,
+        sources=[],
+        search_queries=[],
+    )
+    with (
+        patch.object(container.geo, "reverse_geocode", AsyncMock(return_value=make_geo())),
+        patch.object(container.gemini, "generate_text", AsyncMock(return_value=fake_text)),
+        patch.object(
+            container.gemini,
+            "generate_tts",
+            AsyncMock(return_value="/api/audio/clip.ogg"),
+        ),
+    ):
+        test_app = create_app(container=container, configure_logs=False)
+        with TestClient(test_app) as client:
+            sse_headers = {
+                "Accept": "text/event-stream",
+                "Accept-Encoding": "gzip",
+                "x-hear-client-id": "sse-client",
+            }
+            resp = client.post(
+                "/api/narrate",
+                json={"lat": 51.5142, "lon": -0.0885, "reason": "manual"},
+                headers=sse_headers,
+            )
+            assert resp.status_code == 200
+            assert resp.headers["content-type"].startswith("text/event-stream")
+            assert resp.headers.get("content-encoding") != "gzip"
+
+            events = _parse_sse_events(resp.text)
+            assert [ev["phase"] for ev in events] == [
+                "geocoding",
+                "researching",
+                "generating_audio",
+                "done",
+            ]
+            assert events[1]["short_label"] == "Cornhill, City of London"
+            preview = events[2]["message"]
+            final_msg = events[3]["message"]
+            assert preview["id"] == final_msg["id"]
+            assert preview["audio_url"] is None
+            assert final_msg["audio_url"] == "/api/audio/clip.ogg"
+            assert preview["text"] == final_msg["text"]
+            assert "trigger_status" in events[3]
+
+            chat_resp = client.post(
+                "/api/chat",
+                json={"message": "Tell me more", "lat": 51.5142, "lon": -0.0885},
+                headers=sse_headers,
+            )
+            assert chat_resp.status_code == 200
+            assert chat_resp.headers["content-type"].startswith("text/event-stream")
+            chat_events = _parse_sse_events(chat_resp.text)
+            assert [ev["phase"] for ev in chat_events] == [
+                "geocoding",
+                "replying",
+                "generating_audio",
+                "done",
+            ]
+            assert chat_events[2]["message"]["id"] == chat_events[3]["assistant_message"]["id"]
+            assert chat_events[2]["message"]["audio_url"] is None
+            assert chat_events[3]["assistant_message"]["audio_url"] == "/api/audio/clip.ogg"
+            assert chat_events[3]["user_message"]["text"] == "Tell me more"
+
+            # Default JSON mode remains unchanged
+            json_resp = client.post(
+                "/api/narrate",
+                json={"lat": 51.5142, "lon": -0.0885, "reason": "manual"},
+                headers={"x-hear-client-id": "sse-client"},
+            )
+            assert json_resp.status_code == 200
+            assert json_resp.headers["content-type"].startswith("application/json")
+            assert json_resp.json()["message"]["audio_url"] == "/api/audio/clip.ogg"
+
+
+def test_narrate_sse_preflight_and_midstream_errors(tmp_path: Path) -> None:
+    container = build_container(
+        data_dir=tmp_path,
+        config_path=tmp_path / "config.yaml",
+        env=EnvReader(environ={}),
+        allow_unauthenticated=True,
+    )
+    with (
+        patch.object(container.geo, "reverse_geocode", AsyncMock(return_value=make_geo())),
+        patch.object(
+            container.gemini,
+            "generate_text",
+            AsyncMock(side_effect=RuntimeError("gemini boom")),
+        ),
+    ):
+        test_app = create_app(container=container, configure_logs=False)
+        with TestClient(test_app) as client:
+            headers = {"Accept": "text/event-stream", "x-hear-client-id": "err-client"}
+
+            # Missing coords -> HTTP 400 before stream starts, lock released
+            r_no_coords = client.post("/api/narrate", json={"reason": "manual"}, headers=headers)
+            assert r_no_coords.status_code == 400
+            sess = container.session_manager.get("anon:err-client")
+            assert sess.is_generating is False
+
+            # Busy session -> HTTP 409 before stream starts
+            sess.is_generating = True
+            try:
+                r_busy = client.post(
+                    "/api/narrate",
+                    json={"lat": 51.5142, "lon": -0.0885},
+                    headers=headers,
+                )
+                assert r_busy.status_code == 409
+            finally:
+                sess.is_generating = False
+
+            # Mid-stream failure -> SSE error event and lock released
+            r_err = client.post(
+                "/api/narrate",
+                json={"lat": 51.5142, "lon": -0.0885},
+                headers=headers,
+            )
+            assert r_err.status_code == 200
+            events = _parse_sse_events(r_err.text)
+            assert events[-1]["phase"] == "error"
+            assert "gemini boom" in events[-1]["detail"]
+            assert events[-1]["status_code"] == 500
+            assert sess.is_generating is False
+
+
+@pytest.mark.anyio
+async def test_narrate_sse_client_disconnect_still_persists_turn(tmp_path: Path) -> None:
+    container = build_container(
+        data_dir=tmp_path,
+        config_path=tmp_path / "config.yaml",
+        env=EnvReader(environ={}),
+        allow_unauthenticated=True,
+    )
+    container.db.init()
+    tts_started = asyncio.Event()
+    allow_tts_finish = asyncio.Event()
+
+    async def slow_tts(*_args: Any, **_kwargs: Any) -> str:
+        tts_started.set()
+        await allow_tts_finish.wait()
+        return "/api/audio/detached.ogg"
+
+    with (
+        patch.object(container.geo, "reverse_geocode", AsyncMock(return_value=make_geo())),
+        patch.object(
+            container.gemini,
+            "generate_text",
+            AsyncMock(
+                return_value=GeminiTextResult(
+                    text="Detached narration text.",
+                    sources=[],
+                    search_queries=[],
+                )
+            ),
+        ),
+        patch.object(container.gemini, "generate_tts", slow_tts),
+    ):
+        test_app = create_app(container=container, configure_logs=False)
+        body = json.dumps({"lat": 51.5142, "lon": -0.0885}).encode()
+        body_sent = False
+        disconnect_ev = asyncio.Event()
+        seen_phases: list[str] = []
+
+        async def receive() -> dict[str, Any]:
+            nonlocal body_sent
+            if not body_sent:
+                body_sent = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            await disconnect_ev.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message: Message) -> None:
+            if message["type"] == "http.response.body":
+                chunk = message.get("body", b"").decode()
+                for ev in _parse_sse_events(chunk):
+                    seen_phases.append(ev["phase"])
+                    if ev["phase"] == "generating_audio":
+                        disconnect_ev.set()
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/api/narrate",
+            "raw_path": b"/api/narrate",
+            "query_string": b"",
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"accept", b"text/event-stream"),
+                (b"x-hear-client-id", b"detach-client"),
+            ],
+            "client": ("127.0.0.1", 12345),
+            "server": ("testserver", 80),
+        }
+
+        await asyncio.wait_for(test_app(scope, receive, send), timeout=5.0)
+        assert seen_phases == ["geocoding", "researching", "generating_audio"]
+
+        # Stream disconnected; let TTS finish in the detached background task
+        await asyncio.wait_for(tts_started.wait(), timeout=2.0)
+        allow_tts_finish.set()
+
+        sess = container.session_manager.get("anon:detach-client")
+        for _ in range(50):
+            if not sess.is_generating and len(sess.ui_messages) == 1:
+                break
+            await asyncio.sleep(0.02)
+
+        assert sess.is_generating is False
+        assert len(sess.ui_messages) == 1
+        saved_msg = sess.ui_messages[0]
+        assert isinstance(saved_msg, AssistantMessage)
+        assert saved_msg.text == "Detached narration text."
+        assert saved_msg.audio_url == "/api/audio/detached.ogg"
+        container.db.close()

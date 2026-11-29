@@ -199,6 +199,11 @@ export function createDrawersController({
       "gemini-4-hydrogen"
     );
     document.getElementById("cfgThinkingLevel").value = g.thinking_level || "";
+    setSelectValuePreservingCustom(
+      document.getElementById("cfgTtsModel"),
+      g.tts_model,
+      "gemini-3.8-flash-lite-tts"
+    );
     setSelectValuePreservingCustom(document.getElementById("cfgVoice"), g.tts_voice, "Charon");
     document.getElementById("cfgTtsStyle").value = g.tts_style_prompt || "";
     document.getElementById("cfgMinDist").value = t.min_distance_meters ?? 120;
@@ -406,6 +411,10 @@ export function createDrawersController({
     updated.gemini.model =
       document.getElementById("cfgModel").value || updated.gemini.model || "gemini-4-hydrogen";
     updated.gemini.thinking_level = document.getElementById("cfgThinkingLevel").value || null;
+    updated.gemini.tts_model =
+      document.getElementById("cfgTtsModel").value ||
+      updated.gemini.tts_model ||
+      "gemini-3.8-flash-lite-tts";
     updated.gemini.tts_voice =
       document.getElementById("cfgVoice").value || updated.gemini.tts_voice || "Charon";
     updated.gemini.tts_style_prompt = document.getElementById("cfgTtsStyle").value;

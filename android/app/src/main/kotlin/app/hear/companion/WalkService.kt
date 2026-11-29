@@ -51,6 +51,7 @@ import java.util.UUID
 data class WalkStatus(
   val isWalking: Boolean = false,
   val isGenerating: Boolean = false,
+  val generationPhase: String? = null,
   val playbackState: String = "idle",
   val currentTitle: String? = null,
   val shortLabel: String? = null,
@@ -277,6 +278,7 @@ class WalkService : MediaSessionService() {
       it.copy(
         isWalking = false,
         isGenerating = false,
+        generationPhase = null,
         playbackState = "idle",
         currentTitle = null,
         lat = null,
@@ -457,7 +459,7 @@ class WalkService : MediaSessionService() {
   private fun triggerNarration(reason: String) {
     if (narrationInFlight) return
     narrationInFlight = true
-    _status.update { it.copy(isGenerating = true, lastError = null) }
+    _status.update { it.copy(isGenerating = true, generationPhase = null, lastError = null) }
     updateNotification()
 
     serviceScope.launch {
@@ -469,6 +471,18 @@ class WalkService : MediaSessionService() {
             lon = loc?.longitude,
             heading = if (loc != null && loc.hasBearing()) loc.bearing else null,
             reason = reason,
+            onPhase = { phase, shortLabel ->
+              serviceScope.launch {
+                if (!narrationInFlight) return@launch
+                _status.update {
+                  it.copy(
+                    generationPhase = phase,
+                    shortLabel = shortLabel ?: it.shortLabel,
+                  )
+                }
+                updateNotification()
+              }
+            },
           )
         result.fold(
           onSuccess = { narration ->
@@ -490,7 +504,7 @@ class WalkService : MediaSessionService() {
         )
       } finally {
         narrationInFlight = false
-        _status.update { it.copy(isGenerating = false) }
+        _status.update { it.copy(isGenerating = false, generationPhase = null) }
         updateNotification()
       }
     }
@@ -585,7 +599,13 @@ class WalkService : MediaSessionService() {
     val st = _status.value
     val title =
       when {
-        st.isGenerating -> "Researching & generating audio…"
+        st.isGenerating ->
+          when (st.generationPhase) {
+            "geocoding" -> "Locating…"
+            "researching" -> "Researching…"
+            "generating_audio" -> "Generating audio…"
+            else -> "Researching…"
+          }
         st.playbackState == "playing" && !st.currentTitle.isNullOrBlank() -> st.currentTitle
         !st.shortLabel.isNullOrBlank() -> "Hear • ${st.shortLabel}"
         else -> "Hear walk active"
@@ -654,7 +674,14 @@ class WalkService : MediaSessionService() {
     }
     mediaSession = null
     serviceScope.cancel()
-    _status.update { it.copy(isWalking = false, isGenerating = false, playbackState = "idle") }
+    _status.update {
+      it.copy(
+        isWalking = false,
+        isGenerating = false,
+        generationPhase = null,
+        playbackState = "idle",
+      )
+    }
     super.onDestroy()
   }
 

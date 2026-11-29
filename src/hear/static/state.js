@@ -54,6 +54,7 @@ export const appState = {
   },
   generation: {
     status: GenerationState.IDLE,
+    phase: null,
     startedAt: null,
     reason: null,
   },
@@ -142,6 +143,18 @@ export function getEstimatedCooldownRemaining(state = appState, nowMs = Date.now
   return Math.max(0, trig.cooldown_remaining_s - elapsedSinceUpdateS);
 }
 
+const PHASE_LABELS = Object.freeze({
+  geocoding: "Locating",
+  researching: "Researching",
+  replying: "Replying",
+  generating_audio: "Generating audio",
+});
+
+export function formatGenerationPhase(phase, status = GenerationState.NARRATING) {
+  if (phase && PHASE_LABELS[phase]) return PHASE_LABELS[phase];
+  return status === GenerationState.CHATTING ? "Replying" : "Researching";
+}
+
 export function computeTriggerGate(state = appState, nowMs = Date.now()) {
   if (state.network.status === NetworkState.OFFLINE) {
     return { code: "offline", label: "Offline", tone: "error" };
@@ -150,7 +163,7 @@ export function computeTriggerGate(state = appState, nowMs = Date.now()) {
     const elapsedS = state.generation.startedAt
       ? Math.max(0, Math.floor((nowMs - state.generation.startedAt) / 1000))
       : null;
-    const verb = state.generation.status === GenerationState.CHATTING ? "Replying" : "Researching";
+    const verb = formatGenerationPhase(state.generation.phase, state.generation.status);
     return {
       code: "generating",
       label: elapsedS !== null && elapsedS > 0 ? `${verb}… ${elapsedS}s` : `${verb}…`,

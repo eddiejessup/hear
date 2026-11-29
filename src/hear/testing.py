@@ -47,7 +47,7 @@ class FakeGeminiClient:
     async def generate_tts(
         self,
         text: str,
-        tts_model: str = "gemini-3.8-flash-tts",
+        tts_model: str = "gemini-3.8-flash-lite-tts",
         voice_name: str = "Charon",
         style_prompt: str = "",
     ) -> str | None:

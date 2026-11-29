@@ -130,20 +130,34 @@ export function installNativeEventHandler({
         );
       }
 
-      if (typeof ev.isGenerating === "boolean" && ev.isGenerating !== nativeWasGenerating) {
-        nativeWasGenerating = ev.isGenerating;
-        if (ev.isGenerating && state.generation.status === GenerationState.IDLE) {
-          patchSection(
-            "generation",
-            { status: GenerationState.NARRATING, startedAt: Date.now(), reason: "native" },
-            "native_generation_start"
-          );
-        } else if (!ev.isGenerating && state.generation.reason === "native") {
-          patchSection(
-            "generation",
-            { status: GenerationState.IDLE, startedAt: null, reason: null },
-            "native_generation_end"
-          );
+      if (typeof ev.isGenerating === "boolean") {
+        const nextPhase = typeof ev.generationPhase === "string" ? ev.generationPhase : null;
+        if (ev.isGenerating !== nativeWasGenerating) {
+          nativeWasGenerating = ev.isGenerating;
+          if (ev.isGenerating && state.generation.status === GenerationState.IDLE) {
+            patchSection(
+              "generation",
+              {
+                status: GenerationState.NARRATING,
+                phase: nextPhase,
+                startedAt: Date.now(),
+                reason: "native",
+              },
+              "native_generation_start"
+            );
+          } else if (!ev.isGenerating && state.generation.reason === "native") {
+            patchSection(
+              "generation",
+              { status: GenerationState.IDLE, phase: null, startedAt: null, reason: null },
+              "native_generation_end"
+            );
+          }
+        } else if (
+          ev.isGenerating &&
+          state.generation.reason === "native" &&
+          state.generation.phase !== nextPhase
+        ) {
+          patchSection("generation", { phase: nextPhase }, "native_generation_phase");
         }
       }
 

@@ -105,6 +105,7 @@ function setBadge(el, text, tone = "muted") {
 const ICON_HERE = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9" /><circle cx="12" cy="12" r="5" /><circle cx="12" cy="12" r="1.8" fill="currentColor" stroke="none" /></svg>`;
 const ICON_SEND = `<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6" /></svg>`;
 const ICON_SPIN = `<svg class="spin-icon" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-6.219-8.56" /></svg>`;
+const ICON_SPIN_SM = `<svg class="spin-icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-6.219-8.56" /></svg>`;
 const ICON_PIN = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 21s-6-5.33-6-10a6 6 0 1 1 12 0c0 4.67-6 10-6 10Z" /><circle cx="12" cy="11" r="2.2" /></svg>`;
 const ICON_PLAY = `<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6,4 20,12 6,20" /></svg>`;
 let lastActionMode = null;
@@ -236,7 +237,7 @@ function renderStateUI() {
         "Generation",
         appState.generation.status === GenerationState.IDLE
           ? "idle"
-          : `${appState.generation.status} (${appState.generation.reason || "manual"})`,
+          : `${appState.generation.status}${appState.generation.phase ? ` • ${appState.generation.phase}` : ""} (${appState.generation.reason || "manual"})`,
       ],
       [
         "Device State",
@@ -758,6 +759,98 @@ async function sendPing(audioJustEnded = false) {
 // ---------------------------------------------------------------------------
 // Narration & Chat Steering
 // ---------------------------------------------------------------------------
+async function postStreamingJson(url, body, { onPhase } = {}) {
+  const res = await apiFetch(url, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "text/event-stream, application/json",
+    },
+    body: JSON.stringify(body),
+  });
+
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    return {
+      ok: false,
+      status: res.status,
+      detail: err.detail || res.statusText,
+    };
+  }
+
+  const contentType = res.headers.get("content-type") || "";
+  if (!contentType.includes("text/event-stream") || !res.body) {
+    const data = await res.json().catch(() => ({}));
+    return { ok: true, data };
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let doneData = null;
+
+  const processBlock = (block) => {
+    const dataLines = [];
+    for (const line of block.split(/\r?\n/)) {
+      if (line.startsWith("data:")) {
+        dataLines.push(line.slice(5).trimStart());
+      }
+    }
+    if (dataLines.length === 0) return null;
+    const ev = JSON.parse(dataLines.join("\n"));
+    if (ev.phase === "error") {
+      return {
+        ok: false,
+        status: ev.status_code || 500,
+        detail: ev.detail || "Generation failed",
+      };
+    }
+    if (ev.phase === "done") {
+      doneData = ev;
+      return null;
+    }
+    onPhase?.(ev);
+    return null;
+  };
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const blocks = buffer.split(/\r?\n\r?\n/);
+      buffer = blocks.pop() ?? "";
+      for (const block of blocks) {
+        if (!block.trim()) continue;
+        const errResult = processBlock(block);
+        if (errResult) return errResult;
+      }
+    }
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      const errResult = processBlock(buffer);
+      if (errResult) return errResult;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  if (!doneData) {
+    throw new Error("Stream ended before completion");
+  }
+  return { ok: true, data: doneData };
+}
+
+function updateShortLabelIfPresent(shortLabel) {
+  if (shortLabel && appState.gps.coords) {
+    patchSection(
+      "gps",
+      { coords: { ...appState.gps.coords, short_label: shortLabel } },
+      "gps_label"
+    );
+  }
+}
+
 async function triggerNarration(reason = "manual") {
   if (isGenerating()) return;
   const coords = appState.gps.coords;
@@ -773,56 +866,70 @@ async function triggerNarration(reason = "manual") {
   });
   patchSection(
     "generation",
-    { status: GenerationState.NARRATING, startedAt: Date.now(), reason },
+    { status: GenerationState.NARRATING, phase: null, startedAt: Date.now(), reason },
     "narration_start"
   );
 
   const reqEpoch = profileEpoch;
+  let previewCard = null;
   try {
-    const res = await apiFetch("/api/narrate", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
+    const result = await postStreamingJson(
+      "/api/narrate",
+      {
         lat: coords.lat,
         lon: coords.lon,
         heading: normalizeHeading(coords.heading),
         reason,
-      }),
-    });
+      },
+      {
+        onPhase: (ev) => {
+          if (reqEpoch !== profileEpoch) return;
+          if (ev.phase) {
+            patchSection("generation", { phase: ev.phase }, "narration_phase");
+          }
+          updateShortLabelIfPresent(ev.short_label || ev.message?.location?.short_label);
+          if (ev.phase === "generating_audio" && ev.message && !previewCard) {
+            const emptyEl = document.getElementById("emptyState");
+            if (emptyEl) emptyEl.style.display = "none";
+            previewCard = appendMessageCard(ev.message, false, { audioPending: true });
+          }
+        },
+      }
+    );
 
-    const data = await res.json().catch(() => ({}));
     if (reqEpoch !== profileEpoch) return;
-    if (!res.ok) {
-      if (res.status !== 409) {
+    if (!result.ok) {
+      previewCard?.querySelector(".audio-pending-pill")?.remove();
+      if (result.status !== 409) {
         patchSection(
           "network",
-          { status: NetworkState.ERROR, lastError: `Narrate HTTP ${res.status}` },
+          { status: NetworkState.ERROR, lastError: `Narrate HTTP ${result.status}` },
           "narration_error"
         );
         telemetry.track(
           FrontendEventType.API_ERROR,
-          { endpoint: "/api/narrate", status_code: res.status, reason },
+          { endpoint: "/api/narrate", status_code: result.status, reason },
           TelemetryLevel.ERROR
         );
-        addSystemBanner(`Error: ${data.detail || res.statusText}`);
+        addSystemBanner(`Error: ${result.detail}`);
       }
       return;
     }
 
+    const data = result.data;
     const emptyEl = document.getElementById("emptyState");
     if (emptyEl) emptyEl.style.display = "none";
-    if (data.message?.location?.short_label && appState.gps.coords) {
-      patchSection(
-        "gps",
-        { coords: { ...appState.gps.coords, short_label: data.message.location.short_label } },
-        "gps_label"
-      );
-    }
+    updateShortLabelIfPresent(data.message?.location?.short_label);
     patchSection("network", { status: NetworkState.OK, lastError: null }, "narration_ok");
     patchSection("trigger", { status: data.trigger_status, updatedAt: Date.now() }, "narration_ok");
-    appendMessageCard(data.message, true);
+    if (previewCard) {
+      finalizeAssistantCardAudio(previewCard, data.message, true);
+    } else {
+      appendMessageCard(data.message, true);
+    }
     recordAppendedMessages(data.message);
   } catch (err) {
+    previewCard?.querySelector(".audio-pending-pill")?.remove();
     patchSection(
       "network",
       {
@@ -840,7 +947,7 @@ async function triggerNarration(reason = "manual") {
   } finally {
     patchSection(
       "generation",
-      { status: GenerationState.IDLE, startedAt: null, reason: null },
+      { status: GenerationState.IDLE, phase: null, startedAt: null, reason: null },
       "narration_end"
     );
   }
@@ -860,7 +967,7 @@ async function sendChat(event) {
   updateActionButton();
   patchSection(
     "generation",
-    { status: GenerationState.CHATTING, startedAt: Date.now(), reason: "chat" },
+    { status: GenerationState.CHATTING, phase: null, startedAt: Date.now(), reason: "chat" },
     "chat_start"
   );
 
@@ -876,53 +983,66 @@ async function sendChat(event) {
   );
 
   const reqEpoch = profileEpoch;
+  let previewCard = null;
   try {
-    const res = await apiFetch("/api/chat", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
+    const result = await postStreamingJson(
+      "/api/chat",
+      {
         message: text,
         lat: appState.gps.coords?.lat ?? null,
         lon: appState.gps.coords?.lon ?? null,
-      }),
-    });
-    const data = await res.json().catch(() => ({}));
+      },
+      {
+        onPhase: (ev) => {
+          if (reqEpoch !== profileEpoch) return;
+          if (ev.phase) {
+            patchSection("generation", { phase: ev.phase }, "chat_phase");
+          }
+          updateShortLabelIfPresent(ev.short_label || ev.message?.location?.short_label);
+          if (ev.phase === "generating_audio" && ev.message && !previewCard) {
+            previewCard = appendMessageCard(ev.message, false, { audioPending: true });
+          }
+        },
+      }
+    );
     if (reqEpoch !== profileEpoch) return;
-    if (!res.ok) {
-      userCard?.remove();
-      input.value = text;
+    if (!result.ok) {
+      if (previewCard) {
+        previewCard.querySelector(".audio-pending-pill")?.remove();
+      } else {
+        userCard?.remove();
+        input.value = text;
+      }
       patchSection(
         "network",
-        { status: NetworkState.ERROR, lastError: `Chat HTTP ${res.status}` },
+        { status: NetworkState.ERROR, lastError: `Chat HTTP ${result.status}` },
         "chat_error"
       );
       telemetry.track(
         FrontendEventType.API_ERROR,
-        { endpoint: "/api/chat", status_code: res.status },
+        { endpoint: "/api/chat", status_code: result.status },
         TelemetryLevel.ERROR
       );
-      addSystemBanner(`Error: ${data.detail || res.statusText}`);
+      addSystemBanner(`Error: ${result.detail}`);
       return;
     }
-    if (data.assistant_message?.location?.short_label && appState.gps.coords) {
-      patchSection(
-        "gps",
-        {
-          coords: {
-            ...appState.gps.coords,
-            short_label: data.assistant_message.location.short_label,
-          },
-        },
-        "gps_label"
-      );
-    }
+    const data = result.data;
+    updateShortLabelIfPresent(data.assistant_message?.location?.short_label);
     patchSection("network", { status: NetworkState.OK, lastError: null }, "chat_ok");
     patchSection("trigger", { status: data.trigger_status, updatedAt: Date.now() }, "chat_ok");
-    appendMessageCard(data.assistant_message, true);
+    if (previewCard) {
+      finalizeAssistantCardAudio(previewCard, data.assistant_message, true);
+    } else {
+      appendMessageCard(data.assistant_message, true);
+    }
     recordAppendedMessages(data.user_message, data.assistant_message);
   } catch (err) {
-    userCard?.remove();
-    input.value = text;
+    if (previewCard) {
+      previewCard.querySelector(".audio-pending-pill")?.remove();
+    } else {
+      userCard?.remove();
+      input.value = text;
+    }
     patchSection(
       "network",
       {
@@ -940,7 +1060,7 @@ async function sendChat(event) {
   } finally {
     patchSection(
       "generation",
-      { status: GenerationState.IDLE, startedAt: null, reason: null },
+      { status: GenerationState.IDLE, phase: null, startedAt: null, reason: null },
       "chat_end"
     );
   }
@@ -949,7 +1069,30 @@ async function sendChat(event) {
 // ---------------------------------------------------------------------------
 // UI Rendering
 // ---------------------------------------------------------------------------
-function appendMessageCard(msg, autoPlay) {
+function buildPlayButtonHtml(msg) {
+  if (!msg?.audio_url) return "";
+  const locTitle = msg.location?.short_label || "Current Location";
+  return `<button class="play-clip-btn" aria-label="Play audio" title="Play audio" data-audio-url="${escapeHtml(msg.audio_url)}" data-title="${escapeHtml(locTitle)}" data-subtitle="${escapeHtml(msg.lens?.name || "Hear")}">${ICON_PLAY}</button>`;
+}
+
+function finalizeAssistantCardAudio(card, msg, autoPlay) {
+  const footer = card?.querySelector(".msg-footer");
+  if (footer) {
+    footer.querySelector(".audio-pending-pill")?.remove();
+    if (msg?.audio_url && !footer.querySelector(".play-clip-btn")) {
+      footer.insertAdjacentHTML("beforeend", buildPlayButtonHtml(msg));
+    }
+  }
+  if (autoPlay && msg?.role === "assistant" && msg.audio_url) {
+    audio.playAudioUrl(
+      msg.audio_url,
+      msg.location?.short_label || "Hear",
+      msg.lens?.name || "Historical Narration"
+    );
+  }
+}
+
+function appendMessageCard(msg, autoPlay, { audioPending = false } = {}) {
   const feed = document.getElementById("feed");
   const card = document.createElement("div");
   card.className = `msg-card ${msg.role === "user" ? "user" : "assistant"}`;
@@ -974,9 +1117,11 @@ function appendMessageCard(msg, autoPlay) {
       sourcesHtml = `<div class="sources-list">${links}</div>`;
     }
 
-    const playBtnHtml = msg.audio_url
-      ? `<button class="play-clip-btn" aria-label="Play audio" title="Play audio" data-audio-url="${escapeHtml(msg.audio_url)}" data-title="${escapeHtml(locTitle)}" data-subtitle="${escapeHtml(msg.lens?.name || "Hear")}">${ICON_PLAY}</button>`
-      : "";
+    const audioControlHtml = msg.audio_url
+      ? buildPlayButtonHtml(msg)
+      : audioPending
+        ? `<span class="audio-pending-pill">${ICON_SPIN_SM} Generating audio…</span>`
+        : "";
 
     card.innerHTML = `
       <div class="msg-header">
@@ -986,7 +1131,7 @@ function appendMessageCard(msg, autoPlay) {
       <div class="msg-body">${escapeHtml(msg.text)}</div>
       <div class="msg-footer">
         ${sourcesHtml}
-        ${playBtnHtml}
+        ${audioControlHtml}
       </div>
     `;
   }

@@ -5,7 +5,7 @@ import random
 import re
 import time
 import uuid
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -58,6 +58,9 @@ class SessionBusyError(Exception):
     """Raised when a narration or chat generation turn is already in progress."""
 
 
+PhaseCallback = Callable[[str, dict[str, Any]], Awaitable[None]]
+
+
 @dataclass(frozen=True)
 class TurnResult:
     llm: GeminiTextResult
@@ -91,7 +94,7 @@ class TextAndTtsClient(Protocol):
     async def generate_tts(
         self,
         text: str,
-        tts_model: str = "gemini-3.8-flash-tts",
+        tts_model: str = "gemini-3.8-flash-lite-tts",
         voice_name: str = "Charon",
         style_prompt: str = "",
     ) -> str | None: ...
@@ -387,19 +390,35 @@ class WalkSession:
         resolved_heading = heading if heading is not None else (cur.heading if cur else None)
         return resolved_lat, resolved_lon, resolved_heading
 
+    async def acquire_generation_turn(self) -> Callable[[], None]:
+        """Acquire the generation lock and return an idempotent release callback."""
+        if self.is_generating or self.lock.locked():
+            raise SessionBusyError("Narration or response generation is already in progress.")
+        await self.lock.acquire()
+        if self.is_generating:
+            self.lock.release()
+            raise SessionBusyError("Narration or response generation is already in progress.")
+        self.is_generating = True
+        released = False
+
+        def _release() -> None:
+            nonlocal released
+            if released:
+                return
+            released = True
+            self.is_generating = False
+            self.lock.release()
+
+        return _release
+
     @asynccontextmanager
     async def generation_turn(self) -> AsyncGenerator[None]:
         """Serialize narration/chat turns and reject overlapping requests immediately."""
-        if self.is_generating or self.lock.locked():
-            raise SessionBusyError("Narration or response generation is already in progress.")
-        async with self.lock:
-            if self.is_generating:
-                raise SessionBusyError("Narration or response generation is already in progress.")
-            self.is_generating = True
-            try:
-                yield
-            finally:
-                self.is_generating = False
+        release = await self.acquire_generation_turn()
+        try:
+            yield
+        finally:
+            release()
 
     def _snapshot(self, *, last_active_at: float) -> SessionSnapshot:
         return SessionSnapshot(
@@ -420,6 +439,7 @@ class WalkSession:
         *,
         device_id: str | None = None,
         transform_text: Callable[[str], str] | None = None,
+        on_text_ready: Callable[[GeminiTextResult], Awaitable[None]] | None = None,
     ) -> TurnResult:
         """Run a Gemini text + optional TTS turn and append it to session history."""
         if self._gemini is None:
@@ -449,6 +469,9 @@ class WalkSession:
                 transformed_text = transform_text(llm_result.text)
                 if transformed_text != llm_result.text:
                     llm_result = llm_result.model_copy(update={"text": transformed_text})
+
+            if on_text_ready is not None:
+                await on_text_ready(llm_result)
 
             t_tts = time.monotonic()
             audio_url = await self._gemini.generate_tts(
@@ -665,9 +688,10 @@ class WalkSession:
         location: MessageLocation | None = None,
         lens: LensSummary | None = None,
         reason: str | None = None,
+        message_id: str | None = None,
     ) -> AssistantMessage:
         return AssistantMessage(
-            id=uuid.uuid4().hex[:10],
+            id=message_id or uuid.uuid4().hex[:10],
             type=msg_type,
             timestamp=turn.timestamp,
             location=location,
@@ -721,9 +745,12 @@ class WalkSession:
         geo: GeoContext,
         reason: str | None = "manual",
         device_id: str | None = None,
+        on_phase: PhaseCallback | None = None,
     ) -> AssistantMessage:
         candidate_lenses = self.sample_lenses(config)
         chosen_lens = candidate_lenses[0]
+        message_id = uuid.uuid4().hex[:10]
+        location = MessageLocation(lat=lat, lon=lon, short_label=geo.short_label)
         logger.debug(
             "narration_lenses_sampled",
             candidates=[lens.id for lens in candidate_lenses],
@@ -740,6 +767,24 @@ class WalkSession:
             )
             return cleaned
 
+        async def _on_text_ready(llm_result: GeminiTextResult) -> None:
+            if on_phase is None:
+                return
+            preview = AssistantMessage(
+                id=message_id,
+                type="narration",
+                timestamp=time.time(),
+                location=location,
+                lens=LensSummary(id=chosen_lens.id, name=chosen_lens.name),
+                reason=reason,
+                model=config.gemini.model,
+                text=llm_result.text,
+                audio_url=None,
+                sources=llm_result.sources,
+                search_queries=llm_result.search_queries,
+            )
+            await on_phase("generating_audio", {"message": preview.model_dump(mode="json")})
+
         location_prompt = self.build_narration_prompt(
             lat=lat,
             lon=lon,
@@ -747,11 +792,14 @@ class WalkSession:
             geo=geo,
             lenses=candidate_lenses,
         )
+        if on_phase is not None:
+            await on_phase("researching", {"short_label": geo.short_label})
         turn = await self.run_gemini_turn(
             config,
             location_prompt,
             device_id=device_id,
             transform_text=_extract_lens if len(candidate_lenses) > 1 else None,
+            on_text_ready=_on_text_ready if on_phase is not None else None,
         )
 
         self.last_trigger_location = TriggerLocation(
@@ -765,9 +813,10 @@ class WalkSession:
             msg_type="narration",
             config=config,
             turn=turn,
-            location=MessageLocation(lat=lat, lon=lon, short_label=geo.short_label),
+            location=location,
             lens=LensSummary(id=chosen_lens.id, name=chosen_lens.name),
             reason=reason,
+            message_id=message_id,
         )
         self.ui_messages.append(msg_record)
         if self._store is not None:
@@ -801,6 +850,7 @@ class WalkSession:
         lon: float | None,
         short_label: str | None,
         device_id: str | None = None,
+        on_phase: PhaseCallback | None = None,
     ) -> tuple[UserChatMessage, AssistantMessage]:
         loc_prefix = (
             f"[User current location: {short_label} ({lat:.5f}, {lon:.5f})]\n"
@@ -814,18 +864,45 @@ class WalkSession:
             text=cleaned_message,
         )
         user_prompt_text = format_user_chat_prompt(cleaned_message, loc_prefix=loc_prefix)
-        turn = await self.run_gemini_turn(config, user_prompt_text, device_id=device_id)
-
+        message_id = uuid.uuid4().hex[:10]
         location = (
             MessageLocation(lat=lat, lon=lon, short_label=short_label)
             if short_label and lat is not None and lon is not None
             else None
         )
+
+        async def _on_text_ready(llm_result: GeminiTextResult) -> None:
+            if on_phase is None:
+                return
+            preview = AssistantMessage(
+                id=message_id,
+                type="chat_reply",
+                timestamp=time.time(),
+                location=location,
+                model=config.gemini.model,
+                text=llm_result.text,
+                audio_url=None,
+                sources=llm_result.sources,
+                search_queries=llm_result.search_queries,
+            )
+            await on_phase("generating_audio", {"message": preview.model_dump(mode="json")})
+
+        if on_phase is not None:
+            payload: dict[str, Any] = {"short_label": short_label} if short_label else {}
+            await on_phase("replying", payload)
+        turn = await self.run_gemini_turn(
+            config,
+            user_prompt_text,
+            device_id=device_id,
+            on_text_ready=_on_text_ready if on_phase is not None else None,
+        )
+
         assistant_msg_ui = self._build_assistant_message(
             msg_type="chat_reply",
             config=config,
             turn=turn,
             location=location,
+            message_id=message_id,
         )
         self.ui_messages.append(user_msg_ui)
         self.ui_messages.append(assistant_msg_ui)

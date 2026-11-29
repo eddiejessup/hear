@@ -318,6 +318,18 @@ main {
   cursor: pointer;
 }
 
+.audio-pending-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.74rem;
+  color: var(--muted);
+  background: var(--panel-alt);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 4px 8px;
+}
+
 /* Steering Chat Footer */
 footer {
   background: var(--panel);

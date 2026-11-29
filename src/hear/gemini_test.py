@@ -492,12 +492,13 @@ def test_gemini_generation_debug_progress_logs(tmp_path: Path) -> None:
         for entry in cap
     )
     assert any(
-        entry.get("event") == "gemini_tts_started" and entry.get("model") == "gemini-3.8-flash-tts"
+        entry.get("event") == "gemini_tts_started"
+        and entry.get("model") == "gemini-3.8-flash-lite-tts"
         for entry in cap
     )
     assert any(
         entry.get("event") == "gemini_tts_received"
-        and entry.get("model") == "gemini-3.8-flash-tts"
+        and entry.get("model") == "gemini-3.8-flash-lite-tts"
         and isinstance(entry.get("latency_ms"), int)
         for entry in cap
     )

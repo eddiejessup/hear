@@ -191,6 +191,7 @@ class MainActivity : ComponentActivity() {
     put("type", "status")
     put("isWalking", status.isWalking)
     put("isGenerating", status.isGenerating)
+    put("generationPhase", status.generationPhase ?: JSONObject.NULL)
     put("playbackState", status.playbackState)
     put("currentTitle", status.currentTitle ?: JSONObject.NULL)
     put("shortLabel", status.shortLabel ?: JSONObject.NULL)

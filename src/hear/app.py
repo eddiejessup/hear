@@ -1,18 +1,20 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import time
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from urllib.parse import unquote
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.requests import HTTPConnection
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -58,6 +60,7 @@ from hear.models.events import BackendEventType, EventLevel, EventSource
 from hear.models.session import CurrentLocation
 from hear.paths import AppPaths
 from hear.session import (
+    PhaseCallback,
     SessionBusyError,
     SessionManager,
     WalkSession,
@@ -203,13 +206,33 @@ def _require_editable_profile(identity: RequestIdentity, *, anonymous_detail: st
     return identity.profile_id
 
 
-@asynccontextmanager
-async def _acquire_generation_turn(session: WalkSession) -> AsyncGenerator[None]:
+async def _acquire_generation_turn_handle(session: WalkSession) -> Callable[[], None]:
     try:
-        async with session.generation_turn():
-            yield
+        return await session.acquire_generation_turn()
     except SessionBusyError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+def _wants_event_stream(conn: HTTPConnection) -> bool:
+    return "text/event-stream" in conn.headers.get("accept", "").lower()
+
+
+def _format_sse(payload: dict[str, Any]) -> bytes:
+    return f"data: {json.dumps(payload, separators=(',', ':'))}\n\n".encode()
+
+
+class _GZipNonSseMiddleware:
+    """Apply GZip compression except for Server-Sent Events streams."""
+
+    def __init__(self, app: ASGIApp, *, minimum_size: int = 500) -> None:
+        self.app = app
+        self.gzip = GZipMiddleware(app, minimum_size=minimum_size)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http" and _wants_event_stream(HTTPConnection(scope)):
+            await self.app(scope, receive, send)
+            return
+        await self.gzip(scope, receive, send)
 
 
 class _AuthMiddleware:
@@ -321,6 +344,9 @@ class _RequestLoggingMiddleware:
                         latency_ms=latency_ms,
                     )
                 elif path != "/api/events":
+                    extra_fields: dict[str, Any] = {}
+                    if path in {"/api/narrate", "/api/chat"}:
+                        extra_fields["mode"] = "sse" if _wants_event_stream(conn) else "json"
                     self.events.log(
                         BackendEventType.HTTP_REQUEST,
                         level=EventLevel.INFO,
@@ -329,6 +355,7 @@ class _RequestLoggingMiddleware:
                         path=path,
                         status_code=status_code,
                         latency_ms=latency_ms,
+                        **extra_fields,
                     )
 
 
@@ -384,6 +411,8 @@ def create_app(
         gemini_api_key=gemini_api_key,
     )
 
+    active_tasks: set[asyncio.Task[Any]] = set()
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
         await asyncio.to_thread(c.db.init)
@@ -398,6 +427,10 @@ def create_app(
         try:
             yield
         finally:
+            if active_tasks:
+                for task in list(active_tasks):
+                    task.cancel()
+                await asyncio.gather(*active_tasks, return_exceptions=True)
             try:
                 await c.geo.close()
             except Exception as exc:  # noqa: BLE001
@@ -434,7 +467,7 @@ def create_app(
     app.add_middleware(_AuthMiddleware, auth=c.auth)
     app.add_middleware(_RequestLoggingMiddleware, events=c.events, db=c.db)
     app.add_middleware(_StaticRevalidateMiddleware)
-    app.add_middleware(GZipMiddleware, minimum_size=500)
+    app.add_middleware(_GZipNonSseMiddleware, minimum_size=500)
 
     @app.get("/", response_model=None)
     async def index() -> Response:
@@ -567,24 +600,107 @@ def create_app(
             trigger_status=status,
         )
 
-    @app.post("/api/narrate")
-    async def trigger_narration(req: NarrateRequest, request: Request) -> NarrateResponse:
+    def _start_sse_turn(
+        *,
+        path: str,
+        identity: RequestIdentity,
+        session: WalkSession,
+        release: Callable[[], None],
+        runner: Callable[[PhaseCallback], Awaitable[dict[str, Any]]],
+    ) -> StreamingResponse:
+        queue: asyncio.Queue[bytes | None] = asyncio.Queue()
+
+        async def emit(phase: str, extra: dict[str, Any]) -> None:
+            queue.put_nowait(_format_sse({"phase": phase, **extra}))
+
+        async def _worker() -> None:
+            t0 = time.monotonic()
+            with bind_event_context(
+                owner_id=identity.owner_id,
+                profile_id=identity.profile_id,
+                device_id=identity.device_id,
+                session_id=session.session_id,
+            ):
+                try:
+                    result_payload = await runner(emit)
+                    await emit("done", result_payload)
+                except HTTPException as exc:
+                    latency_ms = int((time.monotonic() - t0) * 1000)
+                    await c.events.log_async(
+                        BackendEventType.HTTP_ERROR,
+                        level=EventLevel.ERROR if exc.status_code >= 500 else EventLevel.WARN,
+                        persist=True,
+                        method="POST",
+                        path=path,
+                        mode="sse",
+                        status_code=exc.status_code,
+                        latency_ms=latency_ms,
+                        detail=str(exc.detail),
+                    )
+                    await emit("error", {"detail": str(exc.detail), "status_code": exc.status_code})
+                except Exception as exc:  # noqa: BLE001
+                    latency_ms = int((time.monotonic() - t0) * 1000)
+                    await c.events.log_async(
+                        BackendEventType.HTTP_UNHANDLED_ERROR,
+                        level=EventLevel.ERROR,
+                        method="POST",
+                        path=path,
+                        mode="sse",
+                        latency_ms=latency_ms,
+                        error=str(exc),
+                        error_type=type(exc).__name__,
+                    )
+                    await emit("error", {"detail": str(exc), "status_code": 500})
+                finally:
+                    release()
+                    queue.put_nowait(None)
+
+        task = asyncio.create_task(_worker())
+        active_tasks.add(task)
+        task.add_done_callback(active_tasks.discard)
+
+        async def _event_stream() -> AsyncGenerator[bytes]:
+            while True:
+                chunk = await queue.get()
+                if chunk is None:
+                    break
+                yield chunk
+
+        return StreamingResponse(
+            _event_stream(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    @app.post("/api/narrate", response_model=None)
+    async def trigger_narration(
+        req: NarrateRequest, request: Request
+    ) -> NarrateResponse | StreamingResponse:
         session, identity = await _get_session_and_identity(request)
-        async with _acquire_generation_turn(session):
-            cfg = await asyncio.to_thread(c.config_manager.get, identity.profile_id)
+        release = await _acquire_generation_turn_handle(session)
+        try:
             lat, lon, heading = session.resolve_coords(
                 req.lat, req.lon, req.heading, device_id=identity.device_id
             )
-
             if lat is None or lon is None:
                 raise HTTPException(status_code=400, detail="No GPS coordinates available yet.")
+        except BaseException:
+            release()
+            raise
 
+        stream = _wants_event_stream(request)
+
+        async def _run(on_phase: PhaseCallback | None) -> NarrateResponse:
+            cfg = await asyncio.to_thread(c.config_manager.get, identity.profile_id)
             logger.debug(
                 "narration_started",
                 reason=req.reason,
+                mode="sse" if stream else "json",
                 lat=round(lat, 5),
                 lon=round(lon, 5),
             )
+            if on_phase is not None:
+                await on_phase("geocoding", {})
             geo = await c.geo.reverse_geocode(lat, lon)
             msg_record = await session.execute_narration_turn(
                 config=cfg,
@@ -594,30 +710,56 @@ def create_app(
                 geo=geo,
                 reason=req.reason,
                 device_id=identity.device_id,
+                on_phase=on_phase,
             )
             return NarrateResponse(
                 message=msg_record,
                 trigger_status=session.compute_trigger_status(cfg, device_id=identity.device_id),
             )
 
-    @app.post("/api/chat")
-    async def steer_chat(req: ChatRequest, request: Request) -> ChatResponse:
+        if stream:
+
+            async def _sse_runner(emit: PhaseCallback) -> dict[str, Any]:
+                resp = await _run(emit)
+                return resp.model_dump(mode="json")
+
+            return _start_sse_turn(
+                path="/api/narrate",
+                identity=identity,
+                session=session,
+                release=release,
+                runner=_sse_runner,
+            )
+
+        try:
+            return await _run(None)
+        finally:
+            release()
+
+    @app.post("/api/chat", response_model=None)
+    async def steer_chat(req: ChatRequest, request: Request) -> ChatResponse | StreamingResponse:
         cleaned_message = req.message.strip()
         if not cleaned_message:
             raise HTTPException(status_code=400, detail="Empty message.")
 
         session, identity = await _get_session_and_identity(request)
-        async with _acquire_generation_turn(session):
+        release = await _acquire_generation_turn_handle(session)
+        lat, lon, _ = session.resolve_coords(req.lat, req.lon, device_id=identity.device_id)
+        stream = _wants_event_stream(request)
+
+        async def _run(on_phase: PhaseCallback | None) -> ChatResponse:
             cfg = await asyncio.to_thread(c.config_manager.get, identity.profile_id)
-            lat, lon, _ = session.resolve_coords(req.lat, req.lon, device_id=identity.device_id)
             logger.debug(
                 "chat_started",
                 chars=len(cleaned_message),
+                mode="sse" if stream else "json",
                 has_coords=lat is not None and lon is not None,
             )
 
             short_label: str | None = None
             if lat is not None and lon is not None:
+                if on_phase is not None:
+                    await on_phase("geocoding", {})
                 geo = await c.geo.reverse_geocode(lat, lon)
                 short_label = geo.short_label
 
@@ -628,12 +770,32 @@ def create_app(
                 lon=lon,
                 short_label=short_label,
                 device_id=identity.device_id,
+                on_phase=on_phase,
             )
             return ChatResponse(
                 user_message=user_msg_ui,
                 assistant_message=assistant_msg_ui,
                 trigger_status=session.compute_trigger_status(cfg, device_id=identity.device_id),
             )
+
+        if stream:
+
+            async def _sse_runner(emit: PhaseCallback) -> dict[str, Any]:
+                resp = await _run(emit)
+                return resp.model_dump(mode="json")
+
+            return _start_sse_turn(
+                path="/api/chat",
+                identity=identity,
+                session=session,
+                release=release,
+                runner=_sse_runner,
+            )
+
+        try:
+            return await _run(None)
+        finally:
+            release()
 
     @app.post("/api/events")
     async def ingest_client_events(

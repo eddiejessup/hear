@@ -126,6 +126,7 @@ class HearApiClient(
     lon: Double?,
     heading: Float?,
     reason: String,
+    onPhase: (phase: String, shortLabel: String?) -> Unit = { _, _ -> },
   ): Result<NarrateResult> = withContext(Dispatchers.IO) {
     runCatching {
       val payload =
@@ -138,38 +139,101 @@ class HearApiClient(
           put("reason", reason)
         }
 
-      val request = buildPost("/api/narrate", payload)
+      val request =
+        buildPost(
+          path = "/api/narrate",
+          payload = payload,
+          accept = "text/event-stream, application/json",
+        )
       client.newCall(request).execute().use { response ->
-        val bodyStr = response.body.string()
         if (!response.isSuccessful) {
+          val bodyStr = response.body.string()
           throw IOException("Narrate HTTP ${response.code}: ${extractError(bodyStr)}")
         }
-        val root = JSONObject(bodyStr)
-        val msg = root.getJSONObject("message")
-        val loc = msg.optJSONObject("location")
-        val lens = msg.optJSONObject("lens")
-        val shortLabel = loc?.optString("short_label")?.takeIf { it.isNotBlank() }
-        val lensName = lens?.optString("name")?.takeIf { it.isNotBlank() }
-        NarrateResult(
-          audioUrl = msg.optString("audio_url").takeIf { it.isNotBlank() && it != "null" },
-          title = shortLabel ?: "Hear Narration",
-          subtitle = lensName ?: "Historical Companion",
-          text = msg.optString("text", ""),
-          shortLabel = shortLabel,
-        )
+        val contentType = response.header("Content-Type").orEmpty()
+        if (contentType.contains("text/event-stream", ignoreCase = true)) {
+          readNarrateEventStream(response.body.source(), onPhase)
+        } else {
+          parseNarrateResult(JSONObject(response.body.string()))
+        }
       }
     }
+  }
+
+  private fun readNarrateEventStream(
+    source: okio.BufferedSource,
+    onPhase: (phase: String, shortLabel: String?) -> Unit,
+  ): NarrateResult {
+    val dataLines = mutableListOf<String>()
+    var finalResult: NarrateResult? = null
+
+    fun flushEvent() {
+      if (dataLines.isEmpty()) return
+      val raw = dataLines.joinToString("\n")
+      dataLines.clear()
+      val ev = JSONObject(raw)
+      val phase = ev.optString("phase")
+      when (phase) {
+        "done" -> finalResult = parseNarrateResult(ev)
+        "error" -> {
+          val detail = ev.optString("detail").takeIf { it.isNotBlank() } ?: "Generation failed"
+          throw IOException("Narrate error: $detail")
+        }
+        else -> {
+          if (phase.isNotBlank()) {
+            val shortLabel =
+              ev.optString("short_label").takeIf { it.isNotBlank() }
+                ?: ev
+                  .optJSONObject("message")
+                  ?.optJSONObject("location")
+                  ?.optString("short_label")
+                  ?.takeIf { it.isNotBlank() }
+            onPhase(phase, shortLabel)
+          }
+        }
+      }
+    }
+
+    while (true) {
+      val line = source.readUtf8Line() ?: break
+      if (line.isEmpty()) {
+        flushEvent()
+      } else if (line.startsWith("data:")) {
+        dataLines.add(line.substring(5).trimStart())
+      }
+    }
+    flushEvent()
+    return finalResult ?: throw IOException("Narrate stream ended before completion")
+  }
+
+  private fun parseNarrateResult(root: JSONObject): NarrateResult {
+    val msg = root.getJSONObject("message")
+    val loc = msg.optJSONObject("location")
+    val lens = msg.optJSONObject("lens")
+    val shortLabel = loc?.optString("short_label")?.takeIf { it.isNotBlank() }
+    val lensName = lens?.optString("name")?.takeIf { it.isNotBlank() }
+    return NarrateResult(
+      audioUrl = msg.optString("audio_url").takeIf { it.isNotBlank() && it != "null" },
+      title = shortLabel ?: "Hear Narration",
+      subtitle = lensName ?: "Historical Companion",
+      text = msg.optString("text", ""),
+      shortLabel = shortLabel,
+    )
   }
 
   private fun buildPost(
     path: String,
     payload: JSONObject,
+    accept: String? = null,
   ): Request {
     val builder =
       Request
         .Builder()
         .url(resolveUrl(path))
         .post(payload.toString().toRequestBody(jsonMediaType))
+    if (accept != null) {
+      builder.header("Accept", accept)
+    }
     for ((k, v) in prefs.buildHeaders()) {
       builder.header(k, v)
     }

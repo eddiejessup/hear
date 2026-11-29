@@ -18,7 +18,7 @@ class GeminiConfig(ConfigModel):
     model: str = Field(default="gemini-4-hydrogen", pattern=_MODEL_ID_PATTERN)
     thinking_level: ThinkingLevel | None = Field(default="medium")
     enable_google_search: bool = True
-    tts_model: str = Field(default="gemini-3.8-flash-tts", pattern=_MODEL_ID_PATTERN)
+    tts_model: str = Field(default="gemini-3.8-flash-lite-tts", pattern=_MODEL_ID_PATTERN)
     tts_voice: str = Field(default="Charon", min_length=1, max_length=64)
     tts_style_prompt: str = Field(default="", max_length=1000)
 
