@@ -12,6 +12,7 @@ from urllib.parse import unquote
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.requests import HTTPConnection
@@ -403,6 +404,7 @@ def create_app(
 
     app.add_middleware(_AuthMiddleware, auth=c.auth)
     app.add_middleware(_RequestLoggingMiddleware, events=c.events, db=c.db)
+    app.add_middleware(GZipMiddleware, minimum_size=500)
 
     @app.get("/", response_model=None)
     async def index() -> Response:

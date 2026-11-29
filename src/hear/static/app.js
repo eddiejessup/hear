@@ -38,6 +38,7 @@ const audioBar = document.getElementById("audioBar");
 const speedBtn = document.getElementById("speedBtn");
 
 const VISIBILITY_SYNC_MIN_INTERVAL_MS = 10_000;
+const GPS_WATCH_PING_MIN_INTERVAL_MS = 3_000;
 let lastStateSyncAt = 0;
 let profileEpoch = 0;
 let syncSeq = 0;
@@ -584,7 +585,16 @@ function startGpsWatch() {
         },
         "gps_fix"
       );
-      sendPing(false);
+      const snap = appState.network.lastPingSnapshot;
+      const lastPingAt = appState.network.lastPingAt;
+      const recentlyPingedNearby =
+        snap &&
+        typeof lastPingAt === "number" &&
+        Date.now() - lastPingAt < GPS_WATCH_PING_MIN_INTERVAL_MS &&
+        approxDistanceMeters(pos.coords.latitude, pos.coords.longitude, snap.lat, snap.lon) < 3.0;
+      if (!recentlyPingedNearby) {
+        sendPing(false);
+      }
     },
     (err) => {
       if (appState.gps.simulated) return;
