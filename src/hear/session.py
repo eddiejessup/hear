@@ -648,23 +648,35 @@ class WalkSession:
         heading: float | None,
         geo: GeoContext,
         lenses: list[LensConfig],
+        delta_meters: float | None = None,
+        elapsed_seconds: float | None = None,
+        trigger_reason: str | None = None,
     ) -> str:
         if not lenses:
             raise ValueError("lenses must contain at least one lens")
         compass = compass_bearing_label(heading)
         heading_str = f" | Heading: {compass}" if compass else ""
+
+        motion_parts = []
+        if delta_meters is not None and elapsed_seconds is not None:
+            motion_parts.append(f"+{delta_meters:.0f}m in {elapsed_seconds:.0f}s")
+        if trigger_reason:
+            motion_parts.append(f"trigger: {trigger_reason}")
+        motion_line = f"Motion: {' | '.join(motion_parts)}\n" if motion_parts else ""
+
         header = (
             f"{format_location_trigger_header(geo.short_label)}\n"
             f"Coordinates: {lat:.5f}, {lon:.5f}{heading_str}\n"
+            f"{motion_line}"
             f"Full address context: {geo.full_address}\n\n"
         )
+
         if len(lenses) == 1:
             lens = lenses[0]
             return (
                 f"{header}"
                 f"Selected Lens ({lens.name}): {lens.prompt}\n\n"
-                "Narrate an insightful segment about this location "
-                "through the selected lens."
+                "Continue the walk's spoken commentary for this spot through this lens."
             )
 
         lens_lines = "\n".join(f"- {lens.id} ({lens.name}): {lens.prompt}" for lens in lenses)
@@ -672,11 +684,11 @@ class WalkSession:
             f"{header}"
             "Candidate Lenses:\n"
             f"{lens_lines}\n\n"
-            "Choose the single candidate lens that yields the sharpest, most verifiable, "
-            "and most illuminating segment for this exact location. "
-            "Begin your response with a single line in the exact format:\n"
+            "Pick the single candidate lens that gives the sharpest, most verifiable, "
+            "and least repetitive angle right here. "
+            "Start with one exact line:\n"
             "LENS: <lens_id>\n"
-            "followed by a blank line and then the spoken narration."
+            "followed by a blank line and then the spoken commentary continuing the walk."
         )
 
     @staticmethod
@@ -785,12 +797,26 @@ class WalkSession:
             )
             await on_phase("generating_audio", {"message": preview.model_dump(mode="json")})
 
+        delta_meters: float | None = None
+        elapsed_seconds: float | None = None
+        if self.last_trigger_location is not None:
+            delta_meters = haversine_meters(
+                self.last_trigger_location.lat,
+                self.last_trigger_location.lon,
+                lat,
+                lon,
+            )
+            elapsed_seconds = max(0.0, time.time() - self.last_trigger_location.timestamp)
+
         location_prompt = self.build_narration_prompt(
             lat=lat,
             lon=lon,
             heading=heading,
             geo=geo,
             lenses=candidate_lenses,
+            delta_meters=delta_meters,
+            elapsed_seconds=elapsed_seconds,
+            trigger_reason=reason,
         )
         if on_phase is not None:
             await on_phase("researching", {"short_label": geo.short_label})

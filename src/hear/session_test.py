@@ -132,6 +132,37 @@ def test_narration_turn_single_enabled_lens_uses_direct_prompt() -> None:
     assert "Candidate Lenses:" not in str(fake_gemini.text_calls[0]["prompt"])
 
 
+def test_narration_turn_includes_motion_and_trigger_reason() -> None:
+    single_cfg = AppConfig(
+        lenses=[LensConfig(id="econ", name="Economics", enabled=True, prompt="Econ prompt")]
+    )
+    geo = make_geo()
+    fake_gemini = FakeGeminiClient(
+        [
+            GeminiTextResult(text="First stop.", search_queries=[], sources=[]),
+            GeminiTextResult(text="Second stop.", search_queries=[], sources=[]),
+        ]
+    )
+    session = WalkSession("anon:test_motion", gemini=fake_gemini)
+
+    asyncio.run(
+        session.execute_narration_turn(
+            single_cfg, 51.5142, -0.0885, None, geo, reason="initial_location"
+        )
+    )
+    prompt1 = str(fake_gemini.text_calls[0]["prompt"])
+    assert "Motion: trigger: initial_location\n" in prompt1
+
+    asyncio.run(
+        session.execute_narration_turn(
+            single_cfg, 51.5155, -0.0885, None, geo, reason="distance (145m >= 120m)"
+        )
+    )
+    prompt2 = str(fake_gemini.text_calls[1]["prompt"])
+    assert "Motion: +145m in " in prompt2
+    assert "| trigger: distance (145m >= 120m)\n" in prompt2
+
+
 def test_failed_gemini_turn_leaves_session_state_untouched(walk_config: AppConfig) -> None:
     cfg = walk_config
     geo = make_geo()
