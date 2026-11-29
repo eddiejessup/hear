@@ -9,6 +9,7 @@ import {
 import {
   bootstrapNativePrefs,
   installNativeEventHandler,
+  isNativeAndroid,
   isNativeWalkActive,
   syncNativeSession,
 } from "./native.js";
@@ -117,10 +118,14 @@ function renderStateUI() {
     gpsDot.className = "gps-dot";
   }
 
+  const nativeIdle = isNativeAndroid() && !isNativeWalkActive() && !appState.gps.simulated;
+
   const locLabel = document.getElementById("locLabel");
   if (coords) {
     locLabel.textContent =
       coords.short_label || `${coords.lat.toFixed(5)}, ${coords.lon.toFixed(5)}`;
+  } else if (nativeIdle) {
+    locLabel.textContent = "Tap Start Walk for GPS (or use Sim)";
   } else if (gpsStatus === GpsState.UNSUPPORTED) {
     locLabel.textContent = "Geolocation not supported in this browser";
   } else if (gpsStatus === GpsState.ERROR && appState.gps.lastError) {
@@ -133,6 +138,8 @@ function renderStateUI() {
   const gpsBadge = document.getElementById("gpsStatusBadge");
   if (gpsStatus === GpsState.SIMULATED) {
     setBadge(gpsBadge, "GPS: sim", "active");
+  } else if (nativeIdle) {
+    setBadge(gpsBadge, "GPS: off", "muted");
   } else if (gpsStatus === GpsState.ACTIVE) {
     const age = formatAgeShort(appState.gps.lastFixAt, nowMs);
     const acc = coords?.accuracy ? ` ±${Math.round(coords.accuracy)}m` : "";
@@ -362,7 +369,16 @@ async function init() {
         navigator.geolocation.clearWatch(appState.gps.watchId);
         patchSection("gps", { watchId: null }, "native_walk_started");
       } else if (!walking && !appState.gps.simulated) {
-        startGpsWatch();
+        patchSection(
+          "gps",
+          {
+            status: GpsState.WAITING,
+            coords: null,
+            lastFixAt: null,
+            lastError: null,
+          },
+          "native_walk_stopped"
+        );
       }
     },
     onResume: () => {
@@ -536,7 +552,7 @@ function normalizeHeading(val) {
 }
 
 function startGpsWatch() {
-  if (isNativeWalkActive()) return;
+  if (isNativeAndroid()) return;
   if (!navigator.geolocation) {
     patchSection(
       "gps",
@@ -585,7 +601,7 @@ function startGpsWatch() {
 }
 
 async function periodicPing() {
-  if (isNativeWalkActive() && !appState.gps.simulated) return;
+  if (isNativeAndroid() && !appState.gps.simulated) return;
   const coords = appState.gps.coords;
   if (!coords || isGenerating()) return;
   const gpsStatus = getEffectiveGpsStatus(appState);
