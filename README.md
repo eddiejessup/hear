@@ -1,6 +1,6 @@
 # Hear — Free-Roam Historical Walking Companion
 
-A personal, location-aware historical audio companion powered by **Gemini 4** (`gemini-4-hydrogen` / `gemini-4-argon` / `gemini-4-carbon` with Google Search grounding + `gemini-3.8-flash-tts`), with a mobile web UI and a thin native **Android** companion shell for locked-screen walks.
+A personal, location-aware historical audio companion powered by **Gemini** (`gemini-helium` / `gemini-4-neon` / `gemini-4-carbon` with Google Search grounding + `gemini-3.8-flash-lite-tts`), with a mobile web UI and a thin native **Android** companion shell for locked-screen walks.
 
 ## Project Structure
 ```text

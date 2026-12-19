@@ -569,14 +569,18 @@ def test_walk_session_forwards_thinking_level() -> None:
     sess = WalkSession(owner_id="profile:elmo", gemini=fake_gemini)
     cfg = AppConfig(
         gemini=GeminiConfig(
-            model="gemini-4-hydrogen",
+            model="gemini-helium",
             thinking_level="high",
+            tts_language_code="en-GB",
+            tts_style_prompt="Neutral London accent",
         )
     )
     asyncio.run(sess.run_gemini_turn(cfg, "Tell me about this street."))
     assert len(fake_gemini.text_calls) == 1
-    assert fake_gemini.text_calls[0]["model"] == "gemini-4-hydrogen"
+    assert fake_gemini.text_calls[0]["model"] == "gemini-helium"
     assert fake_gemini.text_calls[0]["thinking_level"] == "high"
+    assert fake_gemini.tts_call_kwargs[0]["language_code"] == "en-GB"
+    assert fake_gemini.tts_call_kwargs[0]["style_prompt"] == "Neutral London accent"
 
 
 def test_same_second_multiple_resets_produce_unique_readable_session_ids() -> None:

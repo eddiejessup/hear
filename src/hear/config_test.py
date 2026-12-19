@@ -96,8 +96,15 @@ def test_config_models_ignore_legacy_unknown_keys(tmp_path: Path, db_store: Hear
     assert "legacy_root" not in loaded.model_dump()
 
 
-def test_config_manager_loads_bundled_default_when_path_is_none() -> None:
+def test_config_manager_loads_bundled_default_when_path_is_none(tmp_path: Path) -> None:
     mgr = ConfigManager(None)
     cfg = mgr.get_default()
     assert cfg.system_prompt
     assert len(cfg.lenses) > 0
+    assert cfg.gemini.model == "gemini-helium"
+    assert cfg.gemini.tts_language_code == "en-GB"
+    assert cfg.triggers.min_cooldown_seconds == 5.0
+
+    missing_mgr = ConfigManager(tmp_path / "missing_config.yaml")
+    missing_cfg = missing_mgr.get_default()
+    assert missing_cfg == cfg

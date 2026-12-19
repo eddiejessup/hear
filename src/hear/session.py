@@ -106,6 +106,7 @@ class TextAndTtsClient(Protocol):
         tts_model: str = "gemini-3.8-flash-lite-tts",
         voice_name: str = "Charon",
         style_prompt: str = "",
+        language_code: str = "en-GB",
     ) -> str | None: ...
 
 
@@ -488,6 +489,7 @@ class WalkSession:
                 tts_model=gemini_cfg.tts_model,
                 voice_name=gemini_cfg.tts_voice,
                 style_prompt=gemini_cfg.tts_style_prompt,
+                language_code=gemini_cfg.tts_language_code,
             )
             tts_latency_ms = int((time.monotonic() - t_tts) * 1000)
 

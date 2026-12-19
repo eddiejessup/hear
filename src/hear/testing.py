@@ -22,6 +22,7 @@ class FakeGeminiClient:
         self._audio_url = audio_url
         self.text_calls: list[dict[str, object]] = []
         self.tts_calls: list[str] = []
+        self.tts_call_kwargs: list[dict[str, str]] = []
 
     async def generate_text(
         self,
@@ -51,8 +52,17 @@ class FakeGeminiClient:
         tts_model: str = "gemini-3.8-flash-lite-tts",
         voice_name: str = "Charon",
         style_prompt: str = "",
+        language_code: str = "en-GB",
     ) -> str | None:
         self.tts_calls.append(text)
+        self.tts_call_kwargs.append(
+            {
+                "tts_model": tts_model,
+                "voice_name": voice_name,
+                "style_prompt": style_prompt,
+                "language_code": language_code,
+            }
+        )
         return self._audio_url
 
 

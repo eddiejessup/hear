@@ -47,6 +47,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.UUID
+import kotlin.math.ceil
 
 data class WalkStatus(
   val isWalking: Boolean = false,
@@ -81,6 +82,7 @@ class WalkService : MediaSessionService() {
   private var mediaSession: MediaSession? = null
 
   private var pingLoopJob: Job? = null
+  private var cooldownWakeupJob: Job? = null
   private var pingInFlight = false
   private var narrationInFlight = false
   private var locationCallbackRegistered = false
@@ -393,6 +395,39 @@ class WalkService : MediaSessionService() {
   private fun stopPingLoop() {
     pingLoopJob?.cancel()
     pingLoopJob = null
+    cooldownWakeupJob?.cancel()
+    cooldownWakeupJob = null
+  }
+
+  private fun scheduleCooldownWakeup(cooldownRemainingSeconds: Double?) {
+    cooldownWakeupJob?.cancel()
+    cooldownWakeupJob = null
+    val remS = cooldownRemainingSeconds ?: return
+    if (
+      remS <= 0.0 ||
+      !_status.value.isWalking ||
+      !prefs.autoTriggerEnabled ||
+      narrationInFlight ||
+      exoPlayer.isPlaying ||
+      isPlayerPaused()
+    ) {
+      return
+    }
+    val delayMs = ceil(remS * 1_000.0).toLong().coerceAtLeast(0L) + COOLDOWN_WAKEUP_BUFFER_MS
+    cooldownWakeupJob =
+      serviceScope.launch {
+        delay(delayMs)
+        if (
+          _status.value.isWalking &&
+          prefs.autoTriggerEnabled &&
+          !narrationInFlight &&
+          !exoPlayer.isPlaying &&
+          !isPlayerPaused() &&
+          lastLocation != null
+        ) {
+          sendPing(audioJustEnded = false)
+        }
+      }
   }
 
   private suspend fun sendPing(audioJustEnded: Boolean) {
@@ -441,9 +476,13 @@ class WalkService : MediaSessionService() {
             !narrationInFlight &&
             !exoPlayer.isPlaying
           ) {
+            cooldownWakeupJob?.cancel()
+            cooldownWakeupJob = null
             triggerNarration(
               reason = ping.triggerReason ?: "auto",
             )
+          } else if (!ping.shouldTrigger) {
+            scheduleCooldownWakeup(ping.cooldownRemainingSeconds)
           }
         },
         onFailure = { err ->
@@ -458,6 +497,8 @@ class WalkService : MediaSessionService() {
 
   private fun triggerNarration(reason: String) {
     if (narrationInFlight) return
+    cooldownWakeupJob?.cancel()
+    cooldownWakeupJob = null
     narrationInFlight = true
     _status.update { it.copy(isGenerating = true, generationPhase = null, lastError = null) }
     updateNotification()
@@ -690,6 +731,7 @@ class WalkService : MediaSessionService() {
     private const val CHANNEL_ID = "hear_walk_channel"
     private const val NOTIFICATION_ID = 2001
     private const val PING_INTERVAL_MS = 6_000L
+    private const val COOLDOWN_WAKEUP_BUFFER_MS = 120L
 
     const val ACTION_START_WALK = "app.hear.companion.START_WALK"
     const val ACTION_STOP_WALK = "app.hear.companion.STOP_WALK"

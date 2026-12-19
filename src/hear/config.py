@@ -50,7 +50,7 @@ class ConfigManager:
 
     def _load_file_config(self) -> tuple[AppConfig, float]:
         if self.path is None or not self.path.exists():
-            return AppConfig(), 0.0
+            return _load_bundled_default_config(), 0.0
         mtime = self.path.stat().st_mtime
         with open(self.path, encoding="utf-8") as f:
             loaded = yaml.safe_load(f)
@@ -69,7 +69,7 @@ class ConfigManager:
             if file_mtime == 0.0 and not self.path.exists():
                 if self._cache is None:
                     logger.warning("config_file_missing", path=str(self.path))
-                    self._cache = AppConfig()
+                    self._cache = _load_bundled_default_config()
                 return self._cache
 
             try:
@@ -78,7 +78,7 @@ class ConfigManager:
             except (OSError, yaml.YAMLError, ValidationError) as exc:
                 logger.warning("config_reload_failed", path=str(self.path), error=str(exc))
                 if self._cache is None:
-                    self._cache = AppConfig()
+                    self._cache = _load_bundled_default_config()
             return self._cache
 
     def get_with_meta(self, profile_id: str | None = None) -> tuple[AppConfig, bool]:

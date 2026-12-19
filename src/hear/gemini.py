@@ -547,6 +547,7 @@ class GeminiClient:
         tts_model: str = "gemini-3.8-flash-lite-tts",
         voice_name: str = "Charon",
         style_prompt: str = "",
+        language_code: str = "en-GB",
     ) -> str | None:
         """Generate spoken audio using Gemini TTS and save as Ogg Opus (or fallback WAV)."""
         clean_text = re.sub(r"[*_#`~]+", "", text).strip()
@@ -554,17 +555,22 @@ class GeminiClient:
         if style_prompt.strip():
             part["speechMetadata"] = {"style": style_prompt.strip()}
 
+        clean_lang = language_code.strip()
+        speech_config: dict[str, Any] = {
+            "voiceConfig": {
+                "prebuiltVoiceConfig": {
+                    "voiceName": voice_name,
+                }
+            }
+        }
+        if clean_lang:
+            speech_config["languageCode"] = clean_lang
+
         payload: dict[str, Any] = {
             "contents": [{"role": "user", "parts": [part]}],
             "generationConfig": {
                 "responseModalities": ["AUDIO"],
-                "speechConfig": {
-                    "voiceConfig": {
-                        "prebuiltVoiceConfig": {
-                            "voiceName": voice_name,
-                        }
-                    }
-                },
+                "speechConfig": speech_config,
             },
         }
 
@@ -573,6 +579,7 @@ class GeminiClient:
             "gemini_tts_started",
             model=tts_model,
             voice=voice_name,
+            language_code=clean_lang or None,
             chars=len(clean_text),
             has_style=bool(style_prompt.strip()),
         )
@@ -626,6 +633,7 @@ class GeminiClient:
                         persist=False,
                         model=tts_model,
                         voice=voice_name,
+                        language_code=clean_lang or None,
                         mime_type=mime,
                         sample_rate=rate,
                         format=encoded.ext.lstrip("."),

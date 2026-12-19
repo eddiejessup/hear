@@ -274,11 +274,7 @@ export function createDrawersController({
     const g = state.currentConfig.gemini || {};
     const t = state.currentConfig.triggers || {};
 
-    setSelectValuePreservingCustom(
-      document.getElementById("cfgModel"),
-      g.model,
-      "gemini-4-hydrogen"
-    );
+    setSelectValuePreservingCustom(document.getElementById("cfgModel"), g.model, "gemini-helium");
     document.getElementById("cfgThinkingLevel").value = g.thinking_level || "";
     setSelectValuePreservingCustom(
       document.getElementById("cfgTtsModel"),
@@ -288,8 +284,8 @@ export function createDrawersController({
     setSelectValuePreservingCustom(document.getElementById("cfgVoice"), g.tts_voice, "Charon");
     document.getElementById("cfgTtsStyle").value = g.tts_style_prompt || "";
     document.getElementById("cfgMinDist").value = t.min_distance_meters ?? 120;
-    document.getElementById("cfgMinCooldown").value = t.min_cooldown_seconds ?? 90;
-    document.getElementById("cfgMaxSilence").value = t.max_silence_seconds ?? 300;
+    document.getElementById("cfgMinCooldown").value = t.min_cooldown_seconds ?? 5;
+    document.getElementById("cfgMaxSilence").value = t.max_silence_seconds ?? 200;
     document.getElementById("cfgSystemPrompt").value = state.currentConfig.system_prompt || "";
 
     renderConfigLenses(state.currentConfig.lenses || []);
@@ -625,7 +621,7 @@ export function createDrawersController({
     const updated = JSON.parse(JSON.stringify(state.currentConfig || {}));
     updated.gemini = updated.gemini || {};
     updated.gemini.model =
-      document.getElementById("cfgModel").value || updated.gemini.model || "gemini-4-hydrogen";
+      document.getElementById("cfgModel").value || updated.gemini.model || "gemini-helium";
     updated.gemini.thinking_level = document.getElementById("cfgThinkingLevel").value || null;
     updated.gemini.tts_model =
       document.getElementById("cfgTtsModel").value ||
@@ -642,11 +638,11 @@ export function createDrawersController({
     );
     updated.triggers.min_cooldown_seconds = parseNonNegativeFloat(
       document.getElementById("cfgMinCooldown").value,
-      90
+      5
     );
     updated.triggers.max_silence_seconds = parseNonNegativeFloat(
       document.getElementById("cfgMaxSilence").value,
-      300
+      200
     );
 
     updated.system_prompt = document.getElementById("cfgSystemPrompt").value;

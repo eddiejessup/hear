@@ -1,14 +1,15 @@
 gemini:
-  model: gemini-4-hydrogen
+  model: gemini-helium
   thinking_level: medium
   enable_google_search: true
   tts_model: gemini-3.8-flash-lite-tts
   tts_voice: Charon
+  tts_language_code: en-GB
   tts_style_prompt: |-
     Neutral London accent, calm and conversational at an unhurried walking pace. Understated vocal energy, natural pauses between thoughts, dry humour carried by subtle timing rather than emphasis.
 triggers:
   min_distance_meters: 120
-  min_cooldown_seconds: 30
+  min_cooldown_seconds: 5
   max_silence_seconds: 200
   min_drift_for_silence_trigger_meters: 15
 system_prompt: |-

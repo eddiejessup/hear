@@ -39,14 +39,47 @@ const speedBtn = document.getElementById("speedBtn");
 
 const VISIBILITY_SYNC_MIN_INTERVAL_MS = 10_000;
 const GPS_WATCH_PING_MIN_INTERVAL_MS = 3_000;
+const COOLDOWN_WAKEUP_BUFFER_MS = 120;
 let lastStateSyncAt = 0;
+let cooldownWakeupTimer = null;
 let profileEpoch = 0;
 let syncSeq = 0;
 let renderedSessionId = null;
 let renderedMessageIds = [];
 let lastRenderedFeedSignature = null;
 
+function clearCooldownWakeup() {
+  if (cooldownWakeupTimer !== null) {
+    clearTimeout(cooldownWakeupTimer);
+    cooldownWakeupTimer = null;
+  }
+}
+
+function scheduleCooldownWakeup(triggerStatus) {
+  clearCooldownWakeup();
+  if (!appState.device.autoTriggerEnabled) return;
+  if (isNativeAndroid() && !appState.gps.simulated) return;
+  const remS = triggerStatus?.cooldown_remaining_s;
+  if (
+    !triggerStatus ||
+    triggerStatus.should_trigger ||
+    typeof remS !== "number" ||
+    remS <= 0 ||
+    isGenerating() ||
+    isPlayingAudio() ||
+    isPausedAudio()
+  ) {
+    return;
+  }
+  const delayMs = Math.ceil(remS * 1000) + COOLDOWN_WAKEUP_BUFFER_MS;
+  cooldownWakeupTimer = setTimeout(() => {
+    cooldownWakeupTimer = null;
+    periodicPing();
+  }, delayMs);
+}
+
 function bumpProfileEpoch() {
+  clearCooldownWakeup();
   profileEpoch += 1;
   return profileEpoch;
 }
@@ -749,7 +782,10 @@ async function sendPing(audioJustEnded = false) {
       !isGenerating() &&
       !isPlayingAudio()
     ) {
+      clearCooldownWakeup();
       triggerNarration(data.trigger_status.trigger_reason || "auto");
+    } else {
+      scheduleCooldownWakeup(data.trigger_status);
     }
   } catch (err) {
     console.warn("Ping failed:", err);
@@ -868,6 +904,7 @@ function updateShortLabelIfPresent(shortLabel) {
 
 async function triggerNarration(reason = "manual") {
   if (isGenerating()) return;
+  clearCooldownWakeup();
   const coords = appState.gps.coords;
   if (!coords) {
     alert("Waiting for GPS coordinates (or open Settings → Location Simulator).");
@@ -979,6 +1016,7 @@ async function sendChat(event) {
   }
 
   input.value = "";
+  clearCooldownWakeup();
   updateActionButton();
   patchSection(
     "generation",

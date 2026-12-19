@@ -136,8 +136,15 @@ def test_encode_tts_audio_ffmpeg_and_fallback(tmp_path: Path) -> None:
         patch("hear.gemini.shutil.which", return_value="/usr/bin/ffmpeg"),
         patch("hear.gemini.subprocess.run", return_value=fake_proc),
     ):
-        audio_url = asyncio.run(gemini.generate_tts("Hello world"))
+        audio_url = asyncio.run(
+            gemini.generate_tts("Hello world", style_prompt="Neutral London accent")
+        )
     assert audio_url is not None
+    tts_payload = mock_http.post.call_args.kwargs["json"]
+    assert tts_payload["contents"][0]["parts"][0]["speechMetadata"] == {
+        "style": "Neutral London accent"
+    }
+    assert tts_payload["generationConfig"]["speechConfig"]["languageCode"] == "en-GB"
     assert audio_url.endswith(".ogg")
     saved = list(tmp_path.glob("*.ogg"))
     assert len(saved) == 1
@@ -145,6 +152,7 @@ def test_encode_tts_audio_ffmpeg_and_fallback(tmp_path: Path) -> None:
     assert len(emitted) == 1
     ev_name, ev_payload = emitted[0]
     assert ev_name == BackendEventType.GEMINI_TTS_COMPLETED
+    assert ev_payload["language_code"] == "en-GB"
     assert ev_payload["route"] == "ffmpeg_ogg"
     assert ev_payload["format"] == "ogg"
     assert ev_payload["is_wav_input"] is False
@@ -152,6 +160,15 @@ def test_encode_tts_audio_ffmpeg_and_fallback(tmp_path: Path) -> None:
     assert ev_payload["encoded_bytes"] == len(b"OggS\x00fake")
     assert isinstance(ev_payload["encode_latency_ms"], int)
     assert isinstance(ev_payload["tts_api_latency_ms"], int)
+
+    # Blank language_code omits languageCode from speechConfig for auto-detection
+    with (
+        patch("hear.gemini.shutil.which", return_value="/usr/bin/ffmpeg"),
+        patch("hear.gemini.subprocess.run", return_value=fake_proc),
+    ):
+        asyncio.run(gemini.generate_tts("Bonjour", language_code=""))
+    no_lang_payload = mock_http.post.call_args.kwargs["json"]
+    assert "languageCode" not in no_lang_payload["generationConfig"]["speechConfig"]
 
 
 def test_empty_gemini_response_raises_502(tmp_path: Path) -> None:
@@ -168,7 +185,7 @@ def test_empty_gemini_response_raises_502(tmp_path: Path) -> None:
             gemini.generate_text(
                 contents=[GeminiContent(role="user", parts=[GeminiPart(text="Hello")])],
                 system_prompt="System",
-                model="gemini-4-hydrogen",
+                model="gemini-helium",
             )
         )
     assert exc_info.value.status_code == 502
@@ -216,7 +233,7 @@ def test_thought_only_gemini_response_raises_502_and_excludes_thoughts(tmp_path:
             gemini.generate_text(
                 contents=[GeminiContent(role="user", parts=[GeminiPart(text="Hello")])],
                 system_prompt="System",
-                model="gemini-4-hydrogen",
+                model="gemini-helium",
                 thinking_level="medium",
             )
         )
@@ -227,7 +244,7 @@ def test_thought_only_gemini_response_raises_502_and_excludes_thoughts(tmp_path:
         gemini.generate_text(
             contents=[GeminiContent(role="user", parts=[GeminiPart(text="Hello")])],
             system_prompt="System",
-            model="gemini-4-hydrogen",
+            model="gemini-helium",
             thinking_level="medium",
         )
     )
@@ -263,7 +280,7 @@ def test_gemini_generate_text_payload_thinking(tmp_path: Path) -> None:
         gemini.generate_text(
             contents=[GeminiContent(role="user", parts=[GeminiPart(text="Hello")])],
             system_prompt="System",
-            model="gemini-4-hydrogen",
+            model="gemini-helium",
             thinking_level="medium",
         )
     )
@@ -301,7 +318,7 @@ def test_gemini_usage_metadata_parsed_and_logged_on_completion_events(
         gemini.generate_text(
             contents=[GeminiContent(role="user", parts=[GeminiPart(text="Hello")])],
             system_prompt="System",
-            model="gemini-4-hydrogen",
+            model="gemini-helium",
             thinking_level="medium",
         )
     )
@@ -318,7 +335,7 @@ def test_gemini_usage_metadata_parsed_and_logged_on_completion_events(
         gemini.generate_text(
             contents=[GeminiContent(role="user", parts=[GeminiPart(text="Hello")])],
             system_prompt="System",
-            model="gemini-4-hydrogen",
+            model="gemini-helium",
         )
     )
     assert res2.usage is None
@@ -355,7 +372,7 @@ def test_gemini_usage_metadata_parsed_and_logged_on_completion_events(
     sess.reset()
     cfg = AppConfig(
         gemini=GeminiConfig(
-            model="gemini-4-hydrogen",
+            model="gemini-helium",
             thinking_level="medium",
         ),
         lenses=[LensConfig(id="econ", name="Econ", enabled=True, prompt="Econ")],
@@ -415,7 +432,7 @@ def test_event_logger_contextvar_correlation_and_malformed_text_json(
                 gemini.generate_text(
                     contents=[GeminiContent(role="user", parts=[GeminiPart(text="Hi")])],
                     system_prompt="System",
-                    model="gemini-4-hydrogen",
+                    model="gemini-helium",
                 )
             )
         assert exc_info.value.status_code == 502
@@ -471,7 +488,7 @@ def test_gemini_generation_debug_progress_logs(tmp_path: Path) -> None:
             gemini.generate_text(
                 contents=[GeminiContent(role="user", parts=[GeminiPart(text="Tell me")])],
                 system_prompt="System",
-                model="gemini-4-hydrogen",
+                model="gemini-helium",
                 thinking_level="medium",
             )
         )
@@ -480,13 +497,13 @@ def test_gemini_generation_debug_progress_logs(tmp_path: Path) -> None:
     assert audio_url is not None
     assert any(
         entry.get("event") == "gemini_text_started"
-        and entry.get("model") == "gemini-4-hydrogen"
+        and entry.get("model") == "gemini-helium"
         and entry.get("thinking") == "medium"
         for entry in cap
     )
     assert any(
         entry.get("event") == "gemini_text_received"
-        and entry.get("model") == "gemini-4-hydrogen"
+        and entry.get("model") == "gemini-helium"
         and entry.get("thought_tokens") == 40
         and entry.get("queries") == 1
         for entry in cap

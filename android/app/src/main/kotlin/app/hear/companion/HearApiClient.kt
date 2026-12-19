@@ -17,6 +17,7 @@ data class PingResult(
   val triggerReason: String?,
   val distanceMovedMeters: Double?,
   val minDistanceMeters: Double?,
+  val cooldownRemainingSeconds: Double? = null,
 )
 
 data class NarrateResult(
@@ -116,6 +117,7 @@ class HearApiClient(
           triggerReason = trigger?.optString("trigger_reason")?.takeIf { it.isNotBlank() },
           distanceMovedMeters = trigger?.optDoubleOrNull("distance_moved_m"),
           minDistanceMeters = trigger?.optDoubleOrNull("min_distance_m"),
+          cooldownRemainingSeconds = trigger?.optDoubleOrNull("cooldown_remaining_s"),
         )
       }
     }
