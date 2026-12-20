@@ -194,6 +194,8 @@ class MainActivity : ComponentActivity() {
     put("generationPhase", status.generationPhase ?: JSONObject.NULL)
     put("playbackState", status.playbackState)
     put("currentTitle", status.currentTitle ?: JSONObject.NULL)
+    put("positionMs", status.positionMs)
+    put("durationMs", status.durationMs)
     put("shortLabel", status.shortLabel ?: JSONObject.NULL)
     put("lat", status.lat ?: JSONObject.NULL)
     put("lon", status.lon ?: JSONObject.NULL)

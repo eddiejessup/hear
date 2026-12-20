@@ -26,8 +26,10 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.session.CommandButton
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
+import androidx.media3.session.MediaStyleNotificationHelper
 import com.google.android.gms.location.FusedLocationProviderClient
 import com.google.android.gms.location.LocationCallback
 import com.google.android.gms.location.LocationRequest
@@ -69,6 +71,8 @@ data class WalkStatus(
   val lastNarrationAtMs: Long = 0L,
   val lastAudioEndedAtMs: Long = 0L,
   val playbackSpeed: Float = 1.0f,
+  val positionMs: Long = 0L,
+  val durationMs: Long = 0L,
 )
 
 @OptIn(UnstableApi::class)
@@ -83,6 +87,7 @@ class WalkService : MediaSessionService() {
 
   private var pingLoopJob: Job? = null
   private var cooldownWakeupJob: Job? = null
+  private var positionPollJob: Job? = null
   private var pingInFlight = false
   private var narrationInFlight = false
   private var locationCallbackRegistered = false
@@ -124,6 +129,8 @@ class WalkService : MediaSessionService() {
         .Builder(this)
         .setAudioAttributes(audioAttributes, true)
         .setHandleAudioBecomingNoisy(true)
+        .setSeekBackIncrementMs(SEEK_INCREMENT_MS)
+        .setSeekForwardIncrementMs(SEEK_INCREMENT_MS)
         .build()
     exoPlayer.setPlaybackSpeed(prefs.playbackSpeed)
     exoPlayer.addListener(playerListener)
@@ -150,6 +157,13 @@ class WalkService : MediaSessionService() {
           else -> super.isCommandAvailable(command)
         }
 
+        override fun play() {
+          if (exoPlayer.playbackState == Player.STATE_ENDED && exoPlayer.currentMediaItem != null) {
+            exoPlayer.seekTo(0)
+          }
+          super.play()
+        }
+
         override fun seekToNext() {
           triggerNarration(reason = "earbud_nexttrack")
         }
@@ -159,14 +173,11 @@ class WalkService : MediaSessionService() {
         }
 
         override fun seekToPrevious() {
-          if (exoPlayer.currentMediaItem != null) {
-            exoPlayer.seekTo(0)
-            exoPlayer.play()
-          }
+          restartCurrentClip()
         }
 
         override fun seekToPreviousMediaItem() {
-          seekToPrevious()
+          restartCurrentClip()
         }
       }
 
@@ -178,10 +189,24 @@ class WalkService : MediaSessionService() {
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
       )
 
+    val seekBackButton =
+      CommandButton
+        .Builder(CommandButton.ICON_SKIP_BACK_10)
+        .setPlayerCommand(Player.COMMAND_SEEK_BACK)
+        .setDisplayName("Back 10s")
+        .build()
+    val seekForwardButton =
+      CommandButton
+        .Builder(CommandButton.ICON_SKIP_FORWARD_10)
+        .setPlayerCommand(Player.COMMAND_SEEK_FORWARD)
+        .setDisplayName("Forward 10s")
+        .build()
+
     mediaSession =
       MediaSession
         .Builder(this, forwardingPlayer)
         .setSessionActivity(openAppIntent)
+        .setMediaButtonPreferences(listOf(seekBackButton, seekForwardButton))
         .build()
 
     _status.update { it.copy(playbackSpeed = prefs.playbackSpeed) }
@@ -241,10 +266,39 @@ class WalkService : MediaSessionService() {
           exoPlayer.play()
         }
       }
+      ACTION_SEEK_TO -> {
+        if (exoPlayer.currentMediaItem != null) {
+          val targetMs = intent.getLongExtra(EXTRA_POSITION_MS, 0L)
+          val duration = exoPlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L }
+          val clamped = if (duration != null) targetMs.coerceIn(0L, duration) else targetMs.coerceAtLeast(0L)
+          exoPlayer.seekTo(clamped)
+          syncPlaybackPosition()
+        }
+      }
+      ACTION_SEEK_BY -> {
+        if (exoPlayer.currentMediaItem != null) {
+          val deltaMs = intent.getLongExtra(EXTRA_DELTA_MS, 0L)
+          val duration = exoPlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L }
+          val raw = exoPlayer.currentPosition + deltaMs
+          val clamped = if (duration != null) raw.coerceIn(0L, duration) else raw.coerceAtLeast(0L)
+          exoPlayer.seekTo(clamped)
+          syncPlaybackPosition()
+        }
+      }
+      ACTION_RESTART_AUDIO -> restartCurrentClip()
       ACTION_STOP_AUDIO -> {
+        stopPositionPolling()
         exoPlayer.stop()
         exoPlayer.clearMediaItems()
-        _status.update { it.copy(playbackState = "idle", currentTitle = null) }
+        _status.update {
+          it.copy(
+            playbackState = "idle",
+            currentTitle = null,
+            positionMs = 0L,
+            durationMs = 0L,
+          )
+        }
+        updateNotification()
       }
       ACTION_SET_SPEED -> {
         val speed = intent.getFloatExtra(EXTRA_SPEED, 1.0f).coerceIn(0.5f, 2.5f)
@@ -271,6 +325,7 @@ class WalkService : MediaSessionService() {
 
   private fun stopWalk() {
     stopPingLoop()
+    stopPositionPolling()
     stopLocationUpdates()
     lastLocation = null
     lastPingSnapshot = null
@@ -283,6 +338,8 @@ class WalkService : MediaSessionService() {
         generationPhase = null,
         playbackState = "idle",
         currentTitle = null,
+        positionMs = 0L,
+        durationMs = 0L,
         lat = null,
         lon = null,
         accuracy = null,
@@ -585,6 +642,36 @@ class WalkService : MediaSessionService() {
     updateNotification()
   }
 
+  private fun restartCurrentClip() {
+    if (exoPlayer.currentMediaItem != null) {
+      exoPlayer.seekTo(0)
+      exoPlayer.play()
+      syncPlaybackPosition()
+    }
+  }
+
+  private fun syncPlaybackPosition() {
+    val dur = exoPlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
+    val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
+    _status.update { it.copy(positionMs = pos, durationMs = dur) }
+  }
+
+  private fun startPositionPolling() {
+    if (positionPollJob?.isActive == true) return
+    positionPollJob =
+      serviceScope.launch {
+        while (isActive && exoPlayer.isPlaying) {
+          syncPlaybackPosition()
+          delay(POSITION_POLL_INTERVAL_MS)
+        }
+      }
+  }
+
+  private fun stopPositionPolling() {
+    positionPollJob?.cancel()
+    positionPollJob = null
+  }
+
   private val playerListener =
     object : Player.Listener {
       override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -594,15 +681,28 @@ class WalkService : MediaSessionService() {
             isPlayerPaused() -> "paused"
             else -> "idle"
           }
-        _status.update { it.copy(playbackState = state) }
+        if (isPlaying) {
+          startPositionPolling()
+        } else {
+          stopPositionPolling()
+        }
+        val dur = exoPlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: _status.value.durationMs
+        val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
+        _status.update { it.copy(playbackState = state, positionMs = pos, durationMs = dur) }
         updateNotification()
       }
 
       override fun onPlaybackStateChanged(playbackState: Int) {
-        if (playbackState == Player.STATE_ENDED) {
+        if (playbackState == Player.STATE_READY) {
+          syncPlaybackPosition()
+        } else if (playbackState == Player.STATE_ENDED) {
+          stopPositionPolling()
+          val dur = exoPlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: _status.value.durationMs
           _status.update {
             it.copy(
               playbackState = "idle",
+              positionMs = dur,
+              durationMs = dur,
               lastAudioEndedAtMs = System.currentTimeMillis(),
             )
           }
@@ -665,35 +765,66 @@ class WalkService : MediaSessionService() {
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
       )
 
-    val narrateIntent =
+    val restartIntent =
       PendingIntent.getService(
         this,
         2,
-        internalIntent(this, ACTION_TRIGGER_NARRATION).apply {
-          putExtra(EXTRA_REASON, "notification_button")
-        },
+        internalIntent(this, ACTION_RESTART_AUDIO),
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
       )
 
-    val stopIntent =
+    val seekBackIntent =
       PendingIntent.getService(
         this,
         3,
-        internalIntent(this, ACTION_STOP_WALK),
+        internalIntent(this, ACTION_SEEK_BY).apply { putExtra(EXTRA_DELTA_MS, -SEEK_INCREMENT_MS) },
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
       )
 
-    return NotificationCompat
-      .Builder(this, CHANNEL_ID)
-      .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-      .setContentTitle(title)
-      .setContentText(distText)
-      .setOngoing(true)
-      .setOnlyAlertOnce(true)
-      .setContentIntent(openIntent)
-      .addAction(0, "Tell me about here", narrateIntent)
-      .addAction(0, "Stop", stopIntent)
-      .build()
+    val playPauseIntent =
+      PendingIntent.getService(
+        this,
+        4,
+        internalIntent(this, ACTION_TOGGLE_PLAY_PAUSE),
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+      )
+
+    val seekForwardIntent =
+      PendingIntent.getService(
+        this,
+        5,
+        internalIntent(this, ACTION_SEEK_BY).apply { putExtra(EXTRA_DELTA_MS, SEEK_INCREMENT_MS) },
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+      )
+
+    val playPauseIcon =
+      if (exoPlayer.isPlaying) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play
+    val playPauseLabel = if (exoPlayer.isPlaying) "Pause" else "Play"
+
+    val builder =
+      NotificationCompat
+        .Builder(this, CHANNEL_ID)
+        .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+        .setContentTitle(title)
+        .setContentText(distText)
+        .setOngoing(true)
+        .setOnlyAlertOnce(true)
+        .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+        .setContentIntent(openIntent)
+        .addAction(android.R.drawable.ic_media_previous, "Restart", restartIntent)
+        .addAction(android.R.drawable.ic_media_rew, "Back 10s", seekBackIntent)
+        .addAction(playPauseIcon, playPauseLabel, playPauseIntent)
+        .addAction(android.R.drawable.ic_media_ff, "Forward 10s", seekForwardIntent)
+
+    mediaSession?.let { session ->
+      builder.setStyle(
+        MediaStyleNotificationHelper
+          .MediaStyle(session)
+          .setShowActionsInCompactView(1, 2, 3),
+      )
+    }
+
+    return builder.build()
   }
 
   private fun updateNotification() {
@@ -707,6 +838,7 @@ class WalkService : MediaSessionService() {
 
   override fun onDestroy() {
     stopPingLoop()
+    stopPositionPolling()
     stopLocationUpdates()
     mediaSession?.run {
       player.release()
@@ -731,12 +863,17 @@ class WalkService : MediaSessionService() {
     private const val NOTIFICATION_ID = 2001
     private const val PING_INTERVAL_MS = 6_000L
     private const val COOLDOWN_WAKEUP_BUFFER_MS = 120L
+    private const val SEEK_INCREMENT_MS = 10_000L
+    private const val POSITION_POLL_INTERVAL_MS = 400L
 
     const val ACTION_START_WALK = "app.hear.companion.START_WALK"
     const val ACTION_STOP_WALK = "app.hear.companion.STOP_WALK"
     const val ACTION_TRIGGER_NARRATION = "app.hear.companion.TRIGGER_NARRATION"
     const val ACTION_PLAY_AUDIO = "app.hear.companion.PLAY_AUDIO"
     const val ACTION_TOGGLE_PLAY_PAUSE = "app.hear.companion.TOGGLE_PLAY_PAUSE"
+    const val ACTION_SEEK_TO = "app.hear.companion.SEEK_TO"
+    const val ACTION_SEEK_BY = "app.hear.companion.SEEK_BY"
+    const val ACTION_RESTART_AUDIO = "app.hear.companion.RESTART_AUDIO"
     const val ACTION_STOP_AUDIO = "app.hear.companion.STOP_AUDIO"
     const val ACTION_SET_SPEED = "app.hear.companion.SET_SPEED"
 
@@ -745,6 +882,8 @@ class WalkService : MediaSessionService() {
     const val EXTRA_TITLE = "title"
     const val EXTRA_SUBTITLE = "subtitle"
     const val EXTRA_SPEED = "speed"
+    const val EXTRA_POSITION_MS = "position_ms"
+    const val EXTRA_DELTA_MS = "delta_ms"
     private const val EXTRA_INTERNAL_NONCE = "internal_nonce"
     private val INTERNAL_ACTION_NONCE = UUID.randomUUID().toString()
 
@@ -792,6 +931,32 @@ class WalkService : MediaSessionService() {
 
     fun togglePlayPause(context: Context) {
       context.startService(internalIntent(context, ACTION_TOGGLE_PLAY_PAUSE))
+    }
+
+    fun seekTo(
+      context: Context,
+      positionMs: Long,
+    ) {
+      val intent =
+        internalIntent(context, ACTION_SEEK_TO).apply {
+          putExtra(EXTRA_POSITION_MS, positionMs)
+        }
+      context.startService(intent)
+    }
+
+    fun seekBy(
+      context: Context,
+      deltaMs: Long,
+    ) {
+      val intent =
+        internalIntent(context, ACTION_SEEK_BY).apply {
+          putExtra(EXTRA_DELTA_MS, deltaMs)
+        }
+      context.startService(intent)
+    }
+
+    fun restartAudio(context: Context) {
+      context.startService(internalIntent(context, ACTION_RESTART_AUDIO))
     }
 
     fun stopAudio(context: Context) {

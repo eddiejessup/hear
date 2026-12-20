@@ -46,6 +46,21 @@ class WebBridge(
   }
 
   @JavascriptInterface
+  fun seekTo(positionMs: Long) {
+    WalkService.seekTo(context, positionMs)
+  }
+
+  @JavascriptInterface
+  fun seekBy(deltaMs: Long) {
+    WalkService.seekBy(context, deltaMs)
+  }
+
+  @JavascriptInterface
+  fun restartAudio() {
+    WalkService.restartAudio(context)
+  }
+
+  @JavascriptInterface
   fun playAudio(
     audioUrl: String?,
     title: String?,
