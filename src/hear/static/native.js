@@ -78,14 +78,6 @@ export function syncNativeSession(state) {
   }
 }
 
-function updateNativePlayerButton(playbackStatus, title) {
-  const btn = document.getElementById("nativePlayPauseBtn");
-  if (!btn) return;
-  const icon = playbackStatus === PlaybackState.PLAYING ? "⏸" : "▶";
-  const label = title || "Hear Narration";
-  btn.textContent = `${icon} ${label}`;
-}
-
 export function installNativeEventHandler({
   state,
   onWalkStateChange = () => {},
@@ -171,15 +163,17 @@ export function installNativeEventHandler({
                 ? PlaybackState.ERROR
                 : PlaybackState.IDLE;
         const title = ev.currentTitle || state.playback.currentTitle;
-        patchSection(
-          "playback",
-          {
-            status: mapped,
-            currentTitle: title,
-          },
-          "native_playback"
-        );
-        updateNativePlayerButton(mapped, title);
+        const playbackPatch = {
+          status: mapped,
+          currentTitle: title,
+        };
+        if (typeof ev.positionMs === "number" && Number.isFinite(ev.positionMs)) {
+          playbackPatch.positionMs = Math.max(0, ev.positionMs);
+        }
+        if (typeof ev.durationMs === "number" && Number.isFinite(ev.durationMs)) {
+          playbackPatch.durationMs = Math.max(0, ev.durationMs);
+        }
+        patchSection("playback", playbackPatch, "native_playback");
       }
 
       if (ev.lastPingAtMs) {

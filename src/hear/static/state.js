@@ -50,6 +50,8 @@ export const appState = {
     speedIdx: 0,
     speeds: [1.0, 1.15, 1.25, 1.4],
     currentTitle: null,
+    positionMs: 0,
+    durationMs: 0,
     lastError: null,
   },
   generation: {

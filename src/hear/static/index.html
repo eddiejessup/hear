@@ -54,18 +54,6 @@
     </div>
   </header>
 
-  <!-- Audio Player Bar -->
-  <div id="audioBar" class="audio-bar">
-    <audio id="mainAudio" controls playsinline></audio>
-    <button
-      id="nativePlayPauseBtn"
-      type="button"
-      class="speed-btn"
-      style="display: none; flex: 1; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;"
-    ></button>
-    <button id="speedBtn" class="speed-btn">1.0x</button>
-  </div>
-
   <!-- Conversation Stream -->
   <main id="feed">
     <div id="emptyState" class="empty-state">
@@ -73,6 +61,41 @@
       Double-tap <strong>Next Track</strong> on your Pixel Buds at any time to trigger a narration hands-free, or steer below.
     </div>
   </main>
+
+  <!-- Audio Player Bar (docked above footer for thumb reach) -->
+  <div id="audioBar" class="audio-bar">
+    <audio id="mainAudio" playsinline hidden></audio>
+    <div class="player-meta-row">
+      <div id="playerTitle" class="player-title">Hear Narration</div>
+      <div id="playerTime" class="player-time">0:00 / 0:00</div>
+    </div>
+    <input
+      type="range"
+      id="audioScrubber"
+      class="audio-scrubber"
+      min="0"
+      max="1000"
+      value="0"
+      step="1"
+      aria-label="Seek audio"
+    />
+    <div class="player-controls-row">
+      <button type="button" id="restartAudioBtn" class="player-btn" aria-label="Restart" title="Restart">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+          <rect x="5" y="5" width="2.6" height="14" rx="1" />
+          <polygon points="19,5 9,12 19,19" />
+        </svg>
+      </button>
+      <button type="button" id="seekBackBtn" class="player-btn player-btn-seek" aria-label="Back 10 seconds" title="Back 10s">-10s</button>
+      <button type="button" id="playPauseBtn" class="player-play-btn" aria-label="Play or pause" title="Play / Pause">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+          <polygon points="7,5 19,12 7,19" />
+        </svg>
+      </button>
+      <button type="button" id="seekForwardBtn" class="player-btn player-btn-seek" aria-label="Forward 10 seconds" title="Forward 10s">+10s</button>
+      <button type="button" id="speedBtn" class="speed-btn" aria-label="Playback speed" title="Playback speed">1.0x</button>
+    </div>
+  </div>
 
   <!-- Steering Chat Input -->
   <footer>

@@ -172,6 +172,7 @@ function updateActionButton() {
 
 function renderStateUI() {
   updateActionButton();
+  audio.syncPlayerUI();
   const nowMs = Date.now();
   const gpsStatus = getEffectiveGpsStatus(appState, nowMs);
   const coords = appState.gps.coords;
