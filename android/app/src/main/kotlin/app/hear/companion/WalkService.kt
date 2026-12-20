@@ -310,7 +310,6 @@ class WalkService : MediaSessionService() {
       LocationRequest
         .Builder(Priority.PRIORITY_HIGH_ACCURACY, 5_000L)
         .setMinUpdateIntervalMillis(3_000L)
-        .setMinUpdateDistanceMeters(2f)
         .build()
 
     try {

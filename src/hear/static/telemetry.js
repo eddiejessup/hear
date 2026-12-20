@@ -184,7 +184,7 @@ export function createTelemetryClient({
   }
 
   function checkGpsStaleness(nowMs = Date.now()) {
-    if (!state) return;
+    if (!state || state.device.visibility === "hidden") return;
     const effective = getEffectiveGpsStatus(state, nowMs);
     if (effective === GpsState.STALE && !wasGpsStale) {
       wasGpsStale = true;
@@ -246,6 +246,7 @@ export function createTelemetryClient({
           );
           break;
         case "gps_fix":
+        case "native_gps_fix":
           checkGpsStaleness();
           break;
         case "gps_simulated":
