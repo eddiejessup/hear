@@ -6,7 +6,7 @@ import os
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
@@ -58,7 +58,7 @@ from hear.models.api import (
 )
 from hear.models.config import AppConfig
 from hear.models.events import BackendEventType, EventLevel, EventSource
-from hear.models.session import CurrentLocation
+from hear.models.session import CurrentLocation, TriggerCause
 from hear.paths import AppPaths
 from hear.session import (
     PhaseCallback,
@@ -601,7 +601,8 @@ def create_app(
         if status.should_trigger:
             await c.events.log_async(
                 BackendEventType.AUTO_TRIGGER_READY,
-                reason=status.trigger_reason,
+                reason=status.trigger_cause.reason if status.trigger_cause else None,
+                reason_detail=status.trigger_cause.detail if status.trigger_cause else None,
                 distance_moved_m=status.distance_moved_m,
                 silence_elapsed_s=status.silence_elapsed_s,
                 short_label=cur_loc.short_label,
@@ -713,16 +714,32 @@ def create_app(
             )
             if on_phase is not None:
                 await on_phase("geocoding", {})
-            geo = await c.geo.reverse_geocode(lat, lon)
+            trigger_cause = TriggerCause(reason=req.reason, detail=req.reason_detail)
+            projected = session.compute_projected_location(
+                lat,
+                lon,
+                heading,
+                reason=trigger_cause.reason,
+                device_id=identity.device_id,
+            )
+            if projected is not None:
+                geo, projected_geo = await asyncio.gather(
+                    c.geo.reverse_geocode(lat, lon),
+                    c.geo.reverse_geocode(projected.lat, projected.lon),
+                )
+                projected = replace(projected, geo=projected_geo)
+            else:
+                geo = await c.geo.reverse_geocode(lat, lon)
             msg_record = await session.execute_narration_turn(
                 config=cfg,
                 lat=lat,
                 lon=lon,
                 heading=heading,
                 geo=geo,
-                reason=req.reason,
+                trigger_cause=trigger_cause,
                 device_id=identity.device_id,
                 on_phase=on_phase,
+                projected=projected,
             )
             return NarrateResponse(
                 message=msg_record,

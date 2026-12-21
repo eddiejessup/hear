@@ -42,6 +42,43 @@ def compass_bearing_label(heading: float | None) -> str | None:
     return f"{dirs[idx]} ({deg}°)"
 
 
+def bearing_between(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Return initial compass bearing in degrees [0, 360) from point 1 to point 2."""
+    phi1 = math.radians(lat1)
+    phi2 = math.radians(lat2)
+    dlambda = math.radians(lon2 - lon1)
+    y = math.sin(dlambda) * math.cos(phi2)
+    x = math.cos(phi1) * math.sin(phi2) - math.sin(phi1) * math.cos(phi2) * math.cos(dlambda)
+    return (math.degrees(math.atan2(y, x)) + 360.0) % 360.0
+
+
+def angular_diff_degrees(a: float, b: float) -> float:
+    """Return shortest angular difference in degrees [0, 180] between two bearings."""
+    diff = abs((a - b + 180.0) % 360.0 - 180.0)
+    return diff
+
+
+def project_point(
+    lat: float, lon: float, bearing_deg: float, distance_m: float
+) -> tuple[float, float]:
+    """Project (lat, lon) forward by `distance_m` along `bearing_deg` on a spherical Earth."""
+    if distance_m <= 0.0:
+        return lat, lon
+    r = 6371000.0
+    ang = distance_m / r
+    brng = math.radians(bearing_deg)
+    phi1 = math.radians(lat)
+    lam1 = math.radians(lon)
+    sin_phi2 = math.sin(phi1) * math.cos(ang) + math.cos(phi1) * math.sin(ang) * math.cos(brng)
+    phi2 = math.asin(max(-1.0, min(1.0, sin_phi2)))
+    lam2 = lam1 + math.atan2(
+        math.sin(brng) * math.sin(ang) * math.cos(phi1),
+        math.cos(ang) - math.sin(phi1) * math.sin(phi2),
+    )
+    lon2 = ((math.degrees(lam2) + 540.0) % 360.0) - 180.0
+    return math.degrees(phi2), lon2
+
+
 @dataclass
 class _CacheEntry:
     lat: float

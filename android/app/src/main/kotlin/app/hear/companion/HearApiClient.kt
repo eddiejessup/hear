@@ -15,6 +15,7 @@ data class PingResult(
   val shortLabel: String?,
   val shouldTrigger: Boolean,
   val triggerReason: String?,
+  val triggerDetail: String? = null,
   val distanceMovedMeters: Double?,
   val minDistanceMeters: Double?,
   val cooldownRemainingSeconds: Double? = null,
@@ -111,10 +112,12 @@ class HearApiClient(
         val root = JSONObject(bodyStr)
         val location = root.optJSONObject("location")
         val trigger = root.optJSONObject("trigger_status")
+        val cause = trigger?.optJSONObject("trigger_cause")
         PingResult(
           shortLabel = location?.optString("short_label")?.takeIf { it.isNotBlank() },
           shouldTrigger = trigger?.optBoolean("should_trigger", false) ?: false,
-          triggerReason = trigger?.optString("trigger_reason")?.takeIf { it.isNotBlank() },
+          triggerReason = cause?.optString("reason")?.takeIf { it.isNotBlank() },
+          triggerDetail = cause?.optString("detail")?.takeIf { it.isNotBlank() },
           distanceMovedMeters = trigger?.optDoubleOrNull("distance_moved_m"),
           minDistanceMeters = trigger?.optDoubleOrNull("min_distance_m"),
           cooldownRemainingSeconds = trigger?.optDoubleOrNull("cooldown_remaining_s"),
@@ -128,6 +131,7 @@ class HearApiClient(
     lon: Double?,
     heading: Float?,
     reason: String,
+    reasonDetail: String? = null,
     onPhase: (phase: String, shortLabel: String?) -> Unit = { _, _ -> },
   ): Result<NarrateResult> = withContext(Dispatchers.IO) {
     runCatching {
@@ -139,6 +143,9 @@ class HearApiClient(
             put("heading", heading.toDouble())
           }
           put("reason", reason)
+          if (!reasonDetail.isNullOrBlank()) {
+            put("reason_detail", reasonDetail)
+          }
         }
 
       val request =

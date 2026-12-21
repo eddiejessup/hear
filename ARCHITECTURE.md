@@ -84,13 +84,16 @@ Each narration turn appends a compact user message (`WalkSession.build_narration
 
 ```text
 [LOCATION TRIGGER — Fleet Street, City of London]
-Coordinates: 51.51410, -0.10720 | Heading: E (90°)
+Coordinates: 51.51410, -0.10720 | Heading: E (90°) | Speed: 1.4 m/s
+Projected (~18s ahead): 51.51410, -0.10684 (~25m E — 120 Fleet Street, City of London)
 Motion: +145m in 110s | trigger: distance (145m >= 120m)
 Full address context: Fleet Street, Temple, City of London, Greater London, UK
 
 Current Lens: toponymy_lore (1 stop)
 Switch Candidates: urban_ecology, commerce_capital
 ```
+
+When the walker is moving steadily along a consistent heading, Hear projects a short lookahead point along their direction of travel (scaled by recent generation latency and skipped during turns or stationary triggers) and passes both current and projected context so micro-scale landmarks are anchored at or slightly ahead of where the user will be when audio starts. `last_trigger_location` remains anchored at the actual GPS coordinates.
 
 On the first stop (or after hitting `MAX_LENS_STREAK`), the last two lines become a single `Candidate Lenses: id1, id2, id3` line.
 

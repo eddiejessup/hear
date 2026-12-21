@@ -8,7 +8,7 @@ from fastapi import HTTPException
 
 from hear.models.config import AppConfig, GeminiConfig, LensConfig
 from hear.models.gemini import GeminiTextResult
-from hear.models.session import CurrentLocation, TriggerLocation
+from hear.models.session import CurrentLocation, TriggerCause, TriggerLocation, TriggerReason
 from hear.session import (
     SessionManager,
     WalkSession,
@@ -317,7 +317,12 @@ def test_narration_turn_includes_motion_and_trigger_reason() -> None:
 
     asyncio.run(
         session.execute_narration_turn(
-            single_cfg, 51.5142, -0.0885, None, geo, reason="initial_location"
+            single_cfg,
+            51.5142,
+            -0.0885,
+            None,
+            geo,
+            trigger_cause=TriggerCause(reason=TriggerReason.INITIAL_LOCATION),
         )
     )
     prompt1 = str(fake_gemini.text_calls[0]["prompt"])
@@ -325,7 +330,12 @@ def test_narration_turn_includes_motion_and_trigger_reason() -> None:
 
     asyncio.run(
         session.execute_narration_turn(
-            single_cfg, 51.5155, -0.0885, None, geo, reason="distance (145m >= 120m)"
+            single_cfg,
+            51.5155,
+            -0.0885,
+            None,
+            geo,
+            trigger_cause=TriggerCause(reason=TriggerReason.DISTANCE, detail="145m >= 120m"),
         )
     )
     prompt2 = str(fake_gemini.text_calls[1]["prompt"])
@@ -376,7 +386,7 @@ def test_trigger_heuristics(walk_config: AppConfig) -> None:
     ).should_trigger
     status = session.compute_trigger_status(walk_config, auto_trigger_enabled=True)
     assert status.should_trigger
-    assert status.trigger_reason == "initial_location"
+    assert status.trigger_cause == TriggerCause(reason=TriggerReason.INITIAL_LOCATION)
 
     # After triggering at Start, cooldown blocks immediate re-trigger
     session.last_trigger_location = TriggerLocation(
@@ -400,8 +410,9 @@ def test_trigger_heuristics(walk_config: AppConfig) -> None:
     session.last_trigger_time = now - 110.0
     status_ready = session.compute_trigger_status(walk_config, auto_trigger_enabled=True)
     assert status_ready.should_trigger
-    assert status_ready.trigger_reason is not None
-    assert status_ready.trigger_reason.startswith("distance")
+    assert status_ready.trigger_cause is not None
+    assert status_ready.trigger_cause.reason == TriggerReason.DISTANCE
+    assert status_ready.trigger_cause.detail is not None
 
 
 def test_initial_location_respects_grace_window_after_opening_chat(walk_config: AppConfig) -> None:
@@ -427,7 +438,7 @@ def test_initial_location_respects_grace_window_after_opening_chat(walk_config: 
     session.last_audio_ended_at = now - 16.0
     status_after_grace = session.compute_trigger_status(walk_config, auto_trigger_enabled=True)
     assert status_after_grace.should_trigger
-    assert status_after_grace.trigger_reason == "initial_location"
+    assert status_after_grace.trigger_cause == TriggerCause(reason=TriggerReason.INITIAL_LOCATION)
 
 
 def test_pause_hold_and_per_device_playback_isolation(walk_config: AppConfig) -> None:
@@ -592,3 +603,93 @@ def test_same_second_multiple_resets_produce_unique_readable_session_ids() -> No
         assert "_elmo_" in session.session_id
         assert session.session_id not in seen
         seen.add(session.session_id)
+
+
+def test_projected_location_lookahead_turn_dampening_and_prompt_formatting() -> None:
+    session = WalkSession(owner_id="profile:elmo")
+    now = time.time()
+    # Two steady northbound fixes ~20m apart
+    session.update_device_location(
+        CurrentLocation(
+            lat=51.5140,
+            lon=-0.0885,
+            heading=0.0,
+            speed=1.4,
+            short_label="Start",
+            full_address="Start",
+            timestamp=now - 14.0,
+        ),
+        device_id="phone",
+    )
+    session.update_device_location(
+        CurrentLocation(
+            lat=51.51418,
+            lon=-0.0885,
+            heading=5.0,
+            speed=1.4,
+            short_label="Current",
+            full_address="Current",
+            timestamp=now,
+        ),
+        device_id="phone",
+    )
+
+    # Distance trigger while walking steadily north -> projects ~25m north
+    proj = session.compute_projected_location(
+        51.51418, -0.0885, 5.0, reason=TriggerReason.DISTANCE, device_id="phone"
+    )
+    assert proj is not None
+    assert 20.0 <= proj.distance_m <= 30.0
+    assert proj.lat > 51.51418
+
+    # Sharp turn (>45° disagreement between heading and recent path) -> skips projection
+    assert (
+        session.compute_projected_location(
+            51.51418, -0.0885, 95.0, reason=TriggerReason.DISTANCE, device_id="phone"
+        )
+        is None
+    )
+
+    # Manual / initial / max_silence triggers skip projection
+    assert (
+        session.compute_projected_location(
+            51.51418, -0.0885, 5.0, reason=TriggerReason.MANUAL, device_id="phone"
+        )
+        is None
+    )
+    assert (
+        session.compute_projected_location(
+            51.51418, -0.0885, 5.0, reason=TriggerReason.INITIAL_LOCATION, device_id="phone"
+        )
+        is None
+    )
+    assert (
+        session.compute_projected_location(
+            51.51418, -0.0885, 5.0, reason=TriggerReason.MAX_SILENCE, device_id="phone"
+        )
+        is None
+    )
+
+    # Prompt includes speed and projected address line
+    geo = make_geo(short_label="41 Abbey Road, St. John's Wood")
+    proj_with_geo = proj.__class__(
+        lat=proj.lat,
+        lon=proj.lon,
+        distance_m=proj.distance_m,
+        heading=proj.heading,
+        speed_mps=proj.speed_mps,
+        lookahead_s=proj.lookahead_s,
+        geo=make_geo(short_label="33 Abbey Road, St. John's Wood"),
+    )
+    prompt = WalkSession.build_narration_prompt(
+        lat=51.51418,
+        lon=-0.0885,
+        heading=5.0,
+        geo=geo,
+        lenses=[LensConfig(id="arch", name="Arch", prompt="Arch")],
+        speed_mps=1.4,
+        projected=proj_with_geo,
+    )
+    assert "Speed: 1.4 m/s" in prompt
+    assert "Projected (~18s ahead):" in prompt
+    assert "33 Abbey Road, St. John's Wood" in prompt

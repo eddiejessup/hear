@@ -606,6 +606,7 @@ class WalkService : MediaSessionService() {
             cooldownWakeupJob = null
             triggerNarration(
               reason = ping.triggerReason ?: "auto",
+              reasonDetail = ping.triggerDetail,
             )
           } else if (!ping.shouldTrigger) {
             scheduleCooldownWakeup(ping.cooldownRemainingSeconds)
@@ -621,7 +622,10 @@ class WalkService : MediaSessionService() {
     }
   }
 
-  private fun triggerNarration(reason: String) {
+  private fun triggerNarration(
+    reason: String,
+    reasonDetail: String? = null,
+  ) {
     if (narrationInFlight) return
     cooldownWakeupJob?.cancel()
     cooldownWakeupJob = null
@@ -638,6 +642,7 @@ class WalkService : MediaSessionService() {
             lon = loc?.longitude,
             heading = if (loc != null && loc.hasBearing()) loc.bearing else null,
             reason = reason,
+            reasonDetail = reasonDetail,
             onPhase = { phase, shortLabel ->
               serviceScope.launch {
                 if (!narrationInFlight) return@launch

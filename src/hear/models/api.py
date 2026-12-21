@@ -12,6 +12,7 @@ from hear.models.session import (
     CurrentLocation,
     DebugInfo,
     TriggerLocation,
+    TriggerReason,
     TriggerStatus,
     UIMessage,
     UserChatMessage,
@@ -64,7 +65,10 @@ class NarrateRequest(HearModel):
     lat: float | None = Field(default=None, ge=-90.0, le=90.0)
     lon: float | None = Field(default=None, ge=-180.0, le=180.0)
     heading: float | None = Field(default=None, ge=0.0, le=360.0)
-    reason: str | None = Field(default="manual", max_length=128)
+    # Canonical reason category that triggered this narration
+    reason: TriggerReason = TriggerReason.MANUAL
+    # Optional human-readable trigger detail (e.g. "145m >= 120m")
+    reason_detail: str | None = Field(default=None, max_length=128)
 
     @field_validator("heading", mode="before")
     @classmethod

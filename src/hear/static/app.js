@@ -784,7 +784,8 @@ async function sendPing(audioJustEnded = false) {
       !isPlayingAudio()
     ) {
       clearCooldownWakeup();
-      triggerNarration(data.trigger_status.trigger_reason || "auto");
+      const cause = data.trigger_status.trigger_cause;
+      triggerNarration(cause?.reason || "auto", cause?.detail || null);
     } else {
       scheduleCooldownWakeup(data.trigger_status);
     }
@@ -903,7 +904,7 @@ function updateShortLabelIfPresent(shortLabel) {
   }
 }
 
-async function triggerNarration(reason = "manual") {
+async function triggerNarration(reason = "manual", reasonDetail = null) {
   if (isGenerating()) return;
   clearCooldownWakeup();
   const coords = appState.gps.coords;
@@ -926,29 +927,29 @@ async function triggerNarration(reason = "manual") {
   const reqEpoch = profileEpoch;
   let previewCard = null;
   try {
-    const result = await postStreamingJson(
-      "/api/narrate",
-      {
-        lat: coords.lat,
-        lon: coords.lon,
-        heading: normalizeHeading(coords.heading),
-        reason,
+    const narrateBody = {
+      lat: coords.lat,
+      lon: coords.lon,
+      heading: normalizeHeading(coords.heading),
+      reason,
+    };
+    if (reasonDetail) {
+      narrateBody.reason_detail = reasonDetail;
+    }
+    const result = await postStreamingJson("/api/narrate", narrateBody, {
+      onPhase: (ev) => {
+        if (reqEpoch !== profileEpoch) return;
+        if (ev.phase) {
+          patchSection("generation", { phase: ev.phase }, "narration_phase");
+        }
+        updateShortLabelIfPresent(ev.short_label || ev.message?.location?.short_label);
+        if (ev.phase === "generating_audio" && ev.message && !previewCard) {
+          const emptyEl = document.getElementById("emptyState");
+          if (emptyEl) emptyEl.style.display = "none";
+          previewCard = appendMessageCard(ev.message, false, { audioPending: true });
+        }
       },
-      {
-        onPhase: (ev) => {
-          if (reqEpoch !== profileEpoch) return;
-          if (ev.phase) {
-            patchSection("generation", { phase: ev.phase }, "narration_phase");
-          }
-          updateShortLabelIfPresent(ev.short_label || ev.message?.location?.short_label);
-          if (ev.phase === "generating_audio" && ev.message && !previewCard) {
-            const emptyEl = document.getElementById("emptyState");
-            if (emptyEl) emptyEl.style.display = "none";
-            previewCard = appendMessageCard(ev.message, false, { audioPending: true });
-          }
-        },
-      }
-    );
+    });
 
     if (reqEpoch !== profileEpoch) return;
     if (!result.ok) {

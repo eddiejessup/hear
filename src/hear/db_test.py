@@ -15,7 +15,7 @@ from hear.db import (
 from hear.models.config import AppConfig, LensConfig
 from hear.models.events import EventLevel, EventSource
 from hear.models.gemini import GeminiTextResult, GroundingSource
-from hear.models.session import CurrentLocation
+from hear.models.session import CurrentLocation, TriggerCause, TriggerReason
 from hear.session import SessionManager, WalkSession
 from hear.testing import FakeGeminiClient, make_geo
 
@@ -105,7 +105,7 @@ def test_session_rehydration_owner_isolation_and_fts(db_store: HearDB) -> None:
             lon=-0.0885,
             heading=90.0,
             geo=geo,
-            reason="manual",
+            trigger_cause=TriggerCause(reason=TriggerReason.MANUAL),
             device_id="phone1",
         )
     )

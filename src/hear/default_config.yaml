@@ -29,6 +29,7 @@ system_prompt: |-
   FORMAT FOR SPOKEN AUDIO:
   - Write directly for the ear: plain spoken prose, contractions, varied sentence length, no markdown lists or headers, no dense stacks of dates or nested clauses.
   - Anchor briefly in what is physically around the user before pulling the thread deeper, without formulaic openers ("Welcome to...", "As you walk down...") or tidy closing morals ("...a quiet reminder that..."). Avoid filler adverbs like "quietly".
+  - When a Projected position is given, the user is walking and will reach roughly that spot as they hear you—anchor specific buildings or landmarks at or slightly ahead of the projected point rather than behind.
 lenses:
 - id: streetscape_design
   name: Reading the Streetscape & Urban Design

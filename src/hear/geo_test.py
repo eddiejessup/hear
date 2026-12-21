@@ -10,8 +10,11 @@ from hear.geo import (
     GeoCache,
     GeoSearchUnavailableError,
     GeoService,
+    angular_diff_degrees,
+    bearing_between,
     compass_bearing_label,
     haversine_meters,
+    project_point,
 )
 from hear.testing import make_geo
 
@@ -30,6 +33,23 @@ def test_compass_bearing() -> None:
     assert compass_bearing_label(359.8) == "N (0°)"
     assert compass_bearing_label(90.0) == "E (90°)"
     assert compass_bearing_label(225.0) == "SW (225°)"
+
+
+def test_project_point_and_bearing_helpers() -> None:
+    lat0, lon0 = 51.5142, -0.0885
+    assert project_point(lat0, lon0, 90.0, 0.0) == (lat0, lon0)
+
+    lat_n, lon_n = project_point(lat0, lon0, 0.0, 30.0)
+    assert haversine_meters(lat0, lon0, lat_n, lon_n) == pytest.approx(30.0, abs=0.5)
+    assert bearing_between(lat0, lon0, lat_n, lon_n) == pytest.approx(0.0, abs=0.5)
+
+    lat_se, lon_se = project_point(lat0, lon0, 140.0, 25.0)
+    assert haversine_meters(lat0, lon0, lat_se, lon_se) == pytest.approx(25.0, abs=0.5)
+    assert bearing_between(lat0, lon0, lat_se, lon_se) == pytest.approx(140.0, abs=0.5)
+
+    assert angular_diff_degrees(350.0, 10.0) == pytest.approx(20.0)
+    assert angular_diff_degrees(10.0, 350.0) == pytest.approx(20.0)
+    assert angular_diff_degrees(90.0, 270.0) == pytest.approx(180.0)
 
 
 def test_geo_cache_anchor_lru_and_ttl() -> None:

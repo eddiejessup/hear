@@ -7,7 +7,7 @@ import time
 import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, Protocol
@@ -19,7 +19,13 @@ from hear.db import (
     format_location_trigger_header,
     format_user_chat_prompt,
 )
-from hear.geo import compass_bearing_label, haversine_meters
+from hear.geo import (
+    angular_diff_degrees,
+    bearing_between,
+    compass_bearing_label,
+    haversine_meters,
+    project_point,
+)
 from hear.logging_utils import EventLogger, bind_event_context, get_logger
 from hear.models.config import AppConfig, LensConfig
 from hear.models.events import BackendEventType
@@ -30,21 +36,61 @@ from hear.models.session import (
     CurrentLocation,
     LensSummary,
     MessageLocation,
+    TriggerCause,
     TriggerLocation,
+    TriggerReason,
     TriggerStatus,
     UIMessage,
     UserChatMessage,
 )
 
+# LRU cap on concurrent in-memory WalkSession instances
 MAX_ACTIVE_SESSIONS = 64
+# Max distinct devices tracked per session
 MAX_TRACKED_DEVICES_PER_SESSION = 32
+
+# Min paused time (seconds) before a mid-clip pause hold can expire
 PAUSE_HOLD_MAX_SECONDS = 180.0
+# Min distance walked while paused (meters) to expire a pause hold
 PAUSE_HOLD_MAX_DISTANCE_METERS = 150.0
+# Short cooldown after an opening chat turn before the first narration triggers
 INITIAL_LOCATION_CHAT_GRACE_SECONDS = 15.0
+
+# Always persist a GPS sample after moving at least this far (meters)
 LOCATION_SAMPLE_MIN_DISTANCE_METERS = 20.0
+# Persist a stationary GPS heartbeat after this many seconds
 LOCATION_SAMPLE_MIN_INTERVAL_SECONDS = 30.0
+
+# Minimum walking speed (m/s, ~2.5 km/h) required to project forward
+PROJECTION_MIN_SPEED_MPS = 0.7
+# Skip projection if the computed lookahead distance is smaller than this (meters)
+PROJECTION_MIN_DISTANCE_METERS = 12.0
+# Cap forward projection distance (meters) to avoid overshooting junctions/corners
+PROJECTION_MAX_DISTANCE_METERS = 35.0
+# Initial EMA seed for combined LLM + TTS generation latency (seconds)
+PROJECTION_DEFAULT_GEN_SECONDS = 18.0
+# Lower clamp on EMA lookahead window (seconds)
+PROJECTION_MIN_GEN_SECONDS = 10.0
+# Upper clamp on EMA lookahead window (seconds)
+PROJECTION_MAX_GEN_SECONDS = 25.0
+# Skip projection if instantaneous heading diverges from recent path by more than this (degrees)
+PROJECTION_MAX_TURN_DIFF_DEGREES = 45.0
+# Min distance between fixes (meters) to estimate recent walking path bearing
+PROJECTION_PATH_MIN_DISTANCE_METERS = 10.0
+# Ignore fixes older than this (seconds) when estimating recent path bearing
+PROJECTION_PATH_MAX_AGE_SECONDS = 45.0
+# Rolling window of recent GPS fixes kept per device for turn detection
+_RECENT_FIXES_MAX = 6
+# Trigger reasons that should not project forward (stationary or user-anchored)
+_NO_PROJECTION_REASONS = frozenset(
+    {TriggerReason.INITIAL_LOCATION, TriggerReason.MANUAL, TriggerReason.MAX_SILENCE}
+)
+
+# Number of lens options offered to the model per narration turn
 MAX_CANDIDATE_LENSES = 3
+# Consecutive stops on one lens before forcing a fresh chapter
 MAX_LENS_STREAK = 3
+# Distinct recently chosen lenses excluded when sampling fresh options
 _RECENT_LENS_COOLDOWN = 3
 _SAFE_ID_RE = re.compile(r"[^a-z0-9_-]+")
 _LENS_HEADER_RE = re.compile(
@@ -79,6 +125,24 @@ class LensMenu:
     current_streak: int = 0
 
 
+@dataclass(frozen=True)
+class ProjectedLocation:
+    # Projected latitude ahead of the current GPS fix
+    lat: float
+    # Projected longitude ahead of the current GPS fix
+    lon: float
+    # Lookahead distance projected forward (meters)
+    distance_m: float
+    # Compass heading used for projection (degrees, 0=N)
+    heading: float
+    # Current walking speed at trigger time (m/s)
+    speed_mps: float
+    # Clamped EMA generation time used for lookahead (seconds)
+    lookahead_s: float
+    # Reverse-geocoded address context at the projected point
+    geo: GeoContext | None = None
+
+
 @dataclass
 class DevicePlaybackState:
     auto_trigger_enabled: bool = False
@@ -87,6 +151,8 @@ class DevicePlaybackState:
     paused_at: float | None = None
     paused_location: tuple[float, float] | None = None
     current_location: CurrentLocation | None = None
+    # Last N (lat, lon, ts) GPS readings for turn detection
+    recent_fixes: list[tuple[float, float, float]] = field(default_factory=list)
     last_seen_at: float = 0.0
 
 
@@ -194,6 +260,7 @@ class WalkSession:
         self.is_generating: bool = False
         self._device_playback: dict[str, DevicePlaybackState] = {}
         self._last_recorded_loc: tuple[float, float, float] | None = None
+        self._gen_latency_ema_s: float = PROJECTION_DEFAULT_GEN_SECONDS
         self.reset(persist_deactivate=False)
 
     @classmethod
@@ -287,6 +354,77 @@ class WalkSession:
         self.current_location = loc
         playback = self._get_device_playback(device_id, now=loc.timestamp)
         playback.current_location = loc
+        playback.recent_fixes.append((loc.lat, loc.lon, loc.timestamp))
+        if len(playback.recent_fixes) > _RECENT_FIXES_MAX:
+            del playback.recent_fixes[:-_RECENT_FIXES_MAX]
+
+    def resolve_speed(self, *, device_id: str | None = None) -> float | None:
+        playback = self.get_device_playback(device_id) if device_id is not None else None
+        cur = (playback.current_location if playback is not None else None) or self.current_location
+        return cur.speed if cur is not None else None
+
+    def compute_projected_location(
+        self,
+        lat: float,
+        lon: float,
+        heading: float | None,
+        *,
+        reason: TriggerReason | None = None,
+        device_id: str | None = None,
+    ) -> ProjectedLocation | None:
+        """Project forward along walking heading to compensate for generation latency."""
+        # Require a valid compass heading and an eligible moving trigger reason.
+        if heading is None or heading < 0.0 or heading > 360.0:
+            return None
+        if reason in _NO_PROJECTION_REASONS:
+            return None
+
+        # Only project when the user is actually walking at a steady pace.
+        speed = self.resolve_speed(device_id=device_id)
+        if speed is None or speed < PROJECTION_MIN_SPEED_MPS:
+            return None
+
+        # Turn check: compare instantaneous heading against the recent walking path bearing
+        # over the last >=10m; skip projection if the user just turned a corner.
+        playback = self.get_device_playback(device_id) if device_id is not None else None
+        if playback is not None and playback.recent_fixes:
+            now_ts = (
+                playback.current_location.timestamp
+                if playback.current_location is not None
+                else time.time()
+            )
+            for prev_lat, prev_lon, prev_ts in reversed(playback.recent_fixes):
+                if (now_ts - prev_ts) > PROJECTION_PATH_MAX_AGE_SECONDS:
+                    break
+                if (
+                    haversine_meters(prev_lat, prev_lon, lat, lon)
+                    >= PROJECTION_PATH_MIN_DISTANCE_METERS
+                ):
+                    path_bearing = bearing_between(prev_lat, prev_lon, lat, lon)
+                    if (
+                        angular_diff_degrees(heading, path_bearing)
+                        > PROJECTION_MAX_TURN_DIFF_DEGREES
+                    ):
+                        return None
+                    break
+
+        # Scale lookahead distance by clamped recent generation latency, capped to avoid overshoot.
+        lookahead_s = max(
+            PROJECTION_MIN_GEN_SECONDS,
+            min(PROJECTION_MAX_GEN_SECONDS, self._gen_latency_ema_s),
+        )
+        dist_m = min(PROJECTION_MAX_DISTANCE_METERS, speed * lookahead_s)
+        if dist_m < PROJECTION_MIN_DISTANCE_METERS:
+            return None
+        proj_lat, proj_lon = project_point(lat, lon, heading, dist_m)
+        return ProjectedLocation(
+            lat=proj_lat,
+            lon=proj_lon,
+            distance_m=dist_m,
+            heading=heading,
+            speed_mps=speed,
+            lookahead_s=lookahead_s,
+        )
 
     def should_record_location_sample(self, lat: float, lon: float, now: float) -> bool:
         if self._last_recorded_loc is None:
@@ -494,6 +632,9 @@ class WalkSession:
             tts_latency_ms = int((time.monotonic() - t_tts) * 1000)
 
         now = time.time()
+        total_gen_s = (llm_latency_ms + (tts_latency_ms or 0)) / 1000.0
+        if total_gen_s > 0.0:
+            self._gen_latency_ema_s = 0.7 * self._gen_latency_ema_s + 0.3 * total_gen_s
         model_turn = GeminiContent(role="model", parts=[GeminiPart(text=llm_result.text)])
         self.gemini_contents = [*trial_contents, model_turn]
         self.last_trigger_time = now
@@ -727,7 +868,7 @@ class WalkSession:
         is_playing_audio = playback.is_playing_audio if playback is not None else False
         pause_hold_active = self.is_pause_hold_active(now, device_id=device_id)
         should_trigger = False
-        trigger_reason: str | None = None
+        trigger_cause: TriggerCause | None = None
 
         if (
             effective_auto
@@ -739,22 +880,28 @@ class WalkSession:
         ):
             if self.last_trigger_location is None:
                 should_trigger = True
-                trigger_reason = "initial_location"
+                trigger_cause = TriggerCause(reason=TriggerReason.INITIAL_LOCATION)
             elif dist_moved_m is not None and dist_moved_m >= min_dist_m:
                 should_trigger = True
-                trigger_reason = f"distance ({int(dist_moved_m)}m >= {int(min_dist_m)}m)"
+                trigger_cause = TriggerCause(
+                    reason=TriggerReason.DISTANCE,
+                    detail=f"{int(dist_moved_m)}m >= {int(min_dist_m)}m",
+                )
             elif (
                 silence_elapsed_s is not None
                 and silence_elapsed_s >= max_silence_s
                 and (dist_moved_m is None or dist_moved_m >= min_drift_m)
             ):
                 should_trigger = True
-                trigger_reason = f"max_silence ({int(silence_elapsed_s)}s >= {int(max_silence_s)}s)"
+                trigger_cause = TriggerCause(
+                    reason=TriggerReason.MAX_SILENCE,
+                    detail=f"{int(silence_elapsed_s)}s >= {int(max_silence_s)}s",
+                )
 
         return TriggerStatus(
             auto_trigger_enabled=effective_auto,
             should_trigger=should_trigger,
-            trigger_reason=trigger_reason,
+            trigger_cause=trigger_cause,
             distance_moved_m=round(dist_moved_m, 1) if dist_moved_m is not None else None,
             min_distance_m=min_dist_m,
             silence_elapsed_s=(
@@ -777,25 +924,47 @@ class WalkSession:
         lenses: list[LensConfig],
         delta_meters: float | None = None,
         elapsed_seconds: float | None = None,
-        trigger_reason: str | None = None,
+        trigger_cause: TriggerCause | None = None,
         current_lens: LensConfig | None = None,
         current_streak: int = 0,
+        speed_mps: float | None = None,
+        projected: ProjectedLocation | None = None,
     ) -> str:
         if not lenses:
             raise ValueError("lenses must contain at least one lens")
         compass = compass_bearing_label(heading)
         heading_str = f" | Heading: {compass}" if compass else ""
+        speed_str = (
+            f" | Speed: {speed_mps:.1f} m/s" if speed_mps is not None and speed_mps >= 0.3 else ""
+        )
+
+        projected_line = ""
+        if projected is not None:
+            proj_compass = compass_bearing_label(projected.heading)
+            proj_dir = f" {proj_compass.split()[0]}" if proj_compass else ""
+            proj_label = ""
+            if projected.geo is not None and projected.geo.short_label:
+                if projected.geo.short_label == geo.short_label:
+                    proj_label = " — same stretch"
+                else:
+                    proj_label = f" — {projected.geo.short_label}"
+            projected_line = (
+                f"Projected (~{projected.lookahead_s:.0f}s ahead): "
+                f"{projected.lat:.5f}, {projected.lon:.5f} "
+                f"(~{projected.distance_m:.0f}m{proj_dir}{proj_label})\n"
+            )
 
         motion_parts = []
         if delta_meters is not None and elapsed_seconds is not None:
             motion_parts.append(f"+{delta_meters:.0f}m in {elapsed_seconds:.0f}s")
-        if trigger_reason:
-            motion_parts.append(f"trigger: {trigger_reason}")
+        if trigger_cause is not None:
+            motion_parts.append(f"trigger: {trigger_cause.format_label()}")
         motion_line = f"Motion: {' | '.join(motion_parts)}\n" if motion_parts else ""
 
         header = (
             f"{format_location_trigger_header(geo.short_label)}\n"
-            f"Coordinates: {lat:.5f}, {lon:.5f}{heading_str}\n"
+            f"Coordinates: {lat:.5f}, {lon:.5f}{heading_str}{speed_str}\n"
+            f"{projected_line}"
             f"{motion_line}"
             f"Full address context: {geo.full_address}\n\n"
         )
@@ -829,7 +998,7 @@ class WalkSession:
         turn: TurnResult,
         location: MessageLocation | None = None,
         lens: LensSummary | None = None,
-        reason: str | None = None,
+        reason: TriggerReason | None = None,
         message_id: str | None = None,
     ) -> AssistantMessage:
         return AssistantMessage(
@@ -885,10 +1054,12 @@ class WalkSession:
         lon: float,
         heading: float | None,
         geo: GeoContext,
-        reason: str | None = "manual",
+        trigger_cause: TriggerCause | None = None,
         device_id: str | None = None,
         on_phase: PhaseCallback | None = None,
+        projected: ProjectedLocation | None = None,
     ) -> AssistantMessage:
+        effective_cause = trigger_cause or TriggerCause(reason=TriggerReason.MANUAL)
         active_lenses = self.active_lenses(config)
         lens_menu = self.select_lens_menu(config)
         candidate_lenses = lens_menu.candidates
@@ -926,7 +1097,7 @@ class WalkSession:
                 timestamp=time.time(),
                 location=location,
                 lens=LensSummary(id=chosen_lens.id, name=chosen_lens.name),
-                reason=reason,
+                reason=effective_cause.reason,
                 model=config.gemini.model,
                 text=llm_result.text,
                 audio_url=None,
@@ -954,9 +1125,11 @@ class WalkSession:
             lenses=candidate_lenses,
             delta_meters=delta_meters,
             elapsed_seconds=elapsed_seconds,
-            trigger_reason=reason,
+            trigger_cause=effective_cause,
             current_lens=lens_menu.current_lens,
             current_streak=lens_menu.current_streak,
+            speed_mps=self.resolve_speed(device_id=device_id),
+            projected=projected,
         )
         if on_phase is not None:
             await on_phase("researching", {"short_label": geo.short_label})
@@ -981,7 +1154,7 @@ class WalkSession:
             turn=turn,
             location=location,
             lens=LensSummary(id=chosen_lens.id, name=chosen_lens.name),
-            reason=reason,
+            reason=effective_cause.reason,
             message_id=message_id,
         )
         self.ui_messages.append(msg_record)
@@ -1001,7 +1174,8 @@ class WalkSession:
             turn=turn,
             short_label=geo.short_label,
             device_id=device_id,
-            reason=reason,
+            reason=effective_cause.reason,
+            reason_detail=effective_cause.detail,
             lens_id=chosen_lens.id,
             lat=round(lat, 5),
             lon=round(lon, 5),

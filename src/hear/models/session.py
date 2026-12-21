@@ -1,9 +1,36 @@
+from enum import StrEnum
 from typing import Literal
 
 from pydantic import Field
 
 from hear.models.common import HearModel
 from hear.models.gemini import GroundingSource
+
+
+class TriggerReason(StrEnum):
+    # First GPS fix of the walk
+    INITIAL_LOCATION = "initial_location"
+    # User walked at least min_distance_meters since last narration
+    DISTANCE = "distance"
+    # Silence exceeded max_silence_seconds with minor GPS drift
+    MAX_SILENCE = "max_silence"
+    # User tapped "Tell me about here" in the UI
+    MANUAL = "manual"
+    # User double-tapped Next Track on earbuds
+    EARBUD_NEXTTRACK = "earbud_nexttrack"
+    # Fallback auto-trigger reason when client omits specifics
+    AUTO = "auto"
+
+
+class TriggerCause(HearModel):
+    # Canonical trigger category
+    reason: TriggerReason
+    # Optional human-readable threshold detail for display/logging (e.g. "145m >= 120m")
+    detail: str | None = None
+
+    def format_label(self) -> str:
+        """Render the reason and optional detail for prompts or logs."""
+        return f"{self.reason} ({self.detail})" if self.detail else str(self.reason)
 
 
 class CurrentLocation(HearModel):
@@ -27,7 +54,8 @@ class TriggerLocation(HearModel):
 class TriggerStatus(HearModel):
     auto_trigger_enabled: bool
     should_trigger: bool
-    trigger_reason: str | None = None
+    # Structured reason and optional detail when should_trigger is True
+    trigger_cause: TriggerCause | None = None
     distance_moved_m: float | None = None
     min_distance_m: float
     silence_elapsed_s: float | None = None
@@ -66,7 +94,8 @@ class AssistantMessage(HearModel):
     timestamp: float
     location: MessageLocation | None = None
     lens: LensSummary | None = None
-    reason: str | None = None
+    # Trigger reason that initiated this narration (None for chat replies)
+    reason: TriggerReason | None = None
     model: str
     text: str
     audio_url: str | None = None

@@ -18,6 +18,7 @@ from hear.models.session import (
     LensSummary,
     MessageLocation,
     TriggerLocation,
+    TriggerReason,
     UIMessage,
     UserChatMessage,
 )
@@ -282,6 +283,16 @@ def _parse_grounding_sources(raw_json: str | None) -> list[GroundingSource]:
     return sources
 
 
+def _parse_stored_reason(raw: str | None) -> TriggerReason | None:
+    if not raw:
+        return None
+    token = raw.strip().split(" ", 1)[0].lower()
+    try:
+        return TriggerReason(token)
+    except ValueError:
+        return None
+
+
 def _row_to_ui_message(row: sqlite3.Row, *, audio_dir: Path | None) -> UIMessage:
     role = str(row["role"])
     text = str(row["text"])
@@ -318,7 +329,7 @@ def _row_to_ui_message(row: sqlite3.Row, *, audio_dir: Path | None) -> UIMessage
         timestamp=float(row["ts"]),
         location=loc,
         lens=lens,
-        reason=row["reason"],
+        reason=_parse_stored_reason(row["reason"]),
         model=str(row["model"] or ""),
         text=text,
         audio_url=audio_url,
