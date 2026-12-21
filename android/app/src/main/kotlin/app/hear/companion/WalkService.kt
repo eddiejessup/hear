@@ -10,8 +10,10 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.location.Location
+import android.os.Build
 import android.os.Looper
 import android.util.Log
+import android.view.KeyEvent
 import androidx.annotation.OptIn
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -202,9 +204,77 @@ class WalkService : MediaSessionService() {
         .setDisplayName("Forward 10s")
         .build()
 
+    val sessionCallback =
+      object : MediaSession.Callback {
+        override fun onConnect(
+          session: MediaSession,
+          controller: MediaSession.ControllerInfo,
+        ): MediaSession.ConnectionResult = MediaSession.ConnectionResult
+          .AcceptedResultBuilder(session)
+          .setAvailablePlayerCommands(
+            MediaSession.ConnectionResult.DEFAULT_PLAYER_COMMANDS
+              .buildUpon()
+              .add(Player.COMMAND_PLAY_PAUSE)
+              .add(Player.COMMAND_SEEK_BACK)
+              .add(Player.COMMAND_SEEK_FORWARD)
+              .add(Player.COMMAND_SEEK_TO_NEXT)
+              .add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
+              .add(Player.COMMAND_SEEK_TO_PREVIOUS)
+              .add(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
+              .build(),
+          ).setMediaButtonPreferences(listOf(seekBackButton, seekForwardButton))
+          .build()
+
+        override fun onMediaButtonEvent(
+          session: MediaSession,
+          controllerInfo: MediaSession.ControllerInfo,
+          intent: Intent,
+        ): Boolean {
+          val keyEvent =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+              intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
+            } else {
+              @Suppress("DEPRECATION")
+              intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT)
+            }
+          if (keyEvent != null) {
+            Log.d(
+              TAG,
+              "onMediaButtonEvent pkg=${controllerInfo.packageName} keyCode=${keyEvent.keyCode} action=${keyEvent.action}",
+            )
+            when (keyEvent.keyCode) {
+              KeyEvent.KEYCODE_MEDIA_PAUSE -> {
+                if (keyEvent.action == KeyEvent.ACTION_DOWN && keyEvent.repeatCount == 0) {
+                  exoPlayer.pause()
+                }
+                return true
+              }
+              KeyEvent.KEYCODE_MEDIA_PLAY -> {
+                if (keyEvent.action == KeyEvent.ACTION_DOWN && keyEvent.repeatCount == 0) {
+                  forwardingPlayer.play()
+                }
+                return true
+              }
+              KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
+                if (keyEvent.action == KeyEvent.ACTION_DOWN && keyEvent.repeatCount == 0) {
+                  if (exoPlayer.isPlaying) {
+                    exoPlayer.pause()
+                  } else {
+                    forwardingPlayer.play()
+                  }
+                }
+                return true
+              }
+            }
+          }
+          return super.onMediaButtonEvent(session, controllerInfo, intent)
+        }
+      }
+
     mediaSession =
       MediaSession
         .Builder(this, forwardingPlayer)
+        .setCallback(sessionCallback)
         .setSessionActivity(openAppIntent)
         .setMediaButtonPreferences(listOf(seekBackButton, seekForwardButton))
         .build()
