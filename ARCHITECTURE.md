@@ -15,17 +15,17 @@ GPS trigger (or manual tap)
 1. Reverse geocode (lat, lon → street / neighbourhood / full address)
   │
   ▼
-2. Lens state machine (decide stay-or-switch options from walk history)
+2. Lens state machine + nearby past-topic lookup (from prior walks in SQLite)
   │
   ▼
-3. Build static system instruction (base persona + active lens catalog + selection rules)
-   + compact per-turn user prompt (location, heading, motion, lens IDs)
+3. Build static system instruction (base persona + optional listener profile + lens catalog + header protocol)
+   + compact per-turn user prompt (location, heading, motion, nearby past topics, lens IDs)
   │
   ▼
 4. Call Gemini generateContent (full walk history + Google Search grounding + thinking)
   │
   ▼
-5. Parse & strip `LENS: <id>` header → record clean prose in history & SQLite → hand off to TTS
+5. Parse & strip `LENS:` / `TOPIC:` headers → record clean prose & topic summary in history & SQLite → hand off to TTS
 ```
 
 Only one generation turn (narration or user chat) can run at a time per session; overlapping requests are rejected immediately via an async lock.
@@ -44,11 +44,12 @@ When auto-trigger is enabled and audio is neither playing nor paused mid-clip, `
 
 ## 3. System Prompt & Prefix-Cache Design
 
-`WalkSession.build_system_prompt(config)` dynamically assembles the `system_instruction` sent to Gemini from three parts:
+`WalkSession.build_system_prompt(config)` dynamically assembles the `system_instruction` sent to Gemini from four parts:
 
 1. **Base persona & rules** (`config.system_prompt` from `default_config.yaml` or a user profile override): tone, audience calibration, continuity/pacing rules, and spoken-audio formatting.
-2. **Available lens catalog** (`AVAILABLE LENSES:`): every currently enabled lens (`- <id> (<name>): <prompt>`). If all lenses are disabled, it falls back to all configured lenses; if none are configured, it falls back to a built-in `general_history` lens.
-3. **Lens selection protocol** (`LENS SELECTION:`, included whenever more than one lens is active): explains how to interpret `Candidate Lenses` vs. `Current Lens` + `Switch Candidates`, instructs the model to choose its lens *before* searching (avoiding wasted searches across all options), specifies the `LENS: <lens_id>` first-line header for narration turns, and tells the model to omit that header on direct user chat replies.
+2. **Listener profile** (`LISTENER PROFILE`, optional, from `config.user_profile`): background context on the listener (such as home neighbourhood or interests) framed lightly so the model calibrates depth and local familiarity without forcing awkward references.
+3. **Available lens catalog** (`AVAILABLE LENSES:`): every currently enabled lens (`- <id> (<name>): <prompt>`). If all lenses are disabled, it falls back to all configured lenses; if none are configured, it falls back to a built-in `general_history` lens.
+4. **Header & lens selection protocol** (`LENS SELECTION:` when multiple lenses are active, or `TOPIC HEADER:` when only one is active): explains how to interpret `Candidate Lenses` vs. `Current Lens` + `Switch Candidates`, instructs the model to choose its lens *before* searching (avoiding wasted searches across all options), specifies the leading `LENS: <lens_id>` and `TOPIC: <headline>` header lines for narration turns, and tells the model to omit those headers on direct user chat replies.
 
 **Why put the lens catalog in `system_instruction`?**
 * The assembled `system_instruction` is **identical across every narration and chat turn** in a walk, maximizing Gemini's implicit prefix/KV cache hits.
@@ -89,11 +90,16 @@ Coming from: Fleet Street, City of London (~31m behind)
 Motion: +145m in 110s | trigger: distance (145m >= 120m)
 Full address context: 120 Fleet Street, Temple, City of London, Greater London, UK
 
+Previously covered nearby (prefer fresh topics; older ones are fine from a genuinely new angle):
+- 4d ago (~140m away): Temple Bar monument and the City of London boundary
+
 Current Lens: toponymy_lore (1 stop)
 Switch Candidates: urban_ecology, commerce_capital
 ```
 
 When the walker is moving steadily along a consistent heading, Hear projects a lookahead **target location** along their direction of travel (scaled by recent generation latency plus an opening-sentence buffer, and skipped during turns or stationary triggers) and presents that target as the turn's primary location with the actual **trigger location** noted as `Coming from:`. Feed cards and persisted narration messages store the target location, while `last_trigger_location` and the live GPS header remain anchored on the actual trigger coordinates (which are also recorded on `narration_completed` events for analysis).
+
+**Cross-session nearby topic memory:** Before each narration turn, Hear queries SQLite for the nearest recent narration `topic_summary` entries from *prior* sessions for the same owner (within a rolling lookback window and generous distance sanity cap, anchored on the turn's target coordinates). Topics already injected earlier in the active walk are excluded so adjacent stops don't repeat the same list. Including relative age and distance lets the model strongly avoid repeating recent stories while staying free to revisit older ones from a fresh angle.
 
 On the first stop (or after hitting `MAX_LENS_STREAK`), the last two lines become a single `Candidate Lenses: id1, id2, id3` line.
 
@@ -104,12 +110,13 @@ On the first stop (or after hitting `MAX_LENS_STREAK`), the last two lines becom
 1. **Gemini call (`GeminiClient.generate_text` in `src/hear/gemini.py`):**
    * Sends the full append-only `gemini_contents` history plus the new user turn, `system_instruction`, optional `thinkingConfig` (`thinking_level`), and optional `google_search` tool.
    * Extracts non-thought text parts, web search queries, grounding sources (capped to 6), and token usage metadata (`prompt_tokens`, `cached_tokens`, `thought_tokens`, `tool_use_prompt_tokens`, `output_tokens`).
-2. **Lens parsing (`WalkSession.parse_chosen_lens`):**
-   * Parses and strips the leading `LENS: <lens_id>` line before the text is sent to TTS or saved into conversation history.
-   * Matches against the turn's offered candidates first, then against the full active lens catalog (so the UI badge and streak state stay accurate if the model ever picks another valid lens), falling back to the first candidate (`current_lens` on stay-or-switch turns) if missing or unrecognized.
+2. **Header parsing (`WalkSession.parse_narration_headers`):**
+   * Parses and strips leading `LENS: <lens_id>` and `TOPIC: <headline>` lines before the text is sent to TTS or saved into conversation history.
+   * Matches the lens against the turn's offered candidates first, then against the full active lens catalog (so the UI badge and streak state stay accurate if the model ever picks another valid lens), falling back to the first candidate (`current_lens` on stay-or-switch turns) if missing or unrecognized.
+   * Persists the extracted headline into `messages.topic_summary` for future cross-session nearby lookups.
 3. **History & persistence (`src/hear/db.py`):**
-   * The raw user turn and the cleaned assistant prose (without the `LENS:` header) are appended to `self.gemini_contents` without mutating earlier turns, preserving prefix-cache continuity.
-   * The turn, prompt text, chosen lens, grounding sources, latencies, and token usage events are persisted to SQLite (`hear.db`) so sessions can be seamlessly rehydrated across restarts.
+   * The raw user turn and the cleaned assistant prose (without `LENS:` or `TOPIC:` headers) are appended to `self.gemini_contents` without mutating earlier turns, preserving prefix-cache continuity.
+   * The turn, prompt text, chosen lens, topic summary, grounding sources, latencies, and token usage events are persisted to SQLite (`hear.db`) so sessions can be seamlessly rehydrated across restarts.
 
 ---
 

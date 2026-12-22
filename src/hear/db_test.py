@@ -11,11 +11,18 @@ from hear.db import (
     HearDB,
     ProfileAlreadyExistsError,
     ProfileNotFoundError,
+    SessionSnapshot,
 )
 from hear.models.config import AppConfig, LensConfig
 from hear.models.events import EventLevel, EventSource
 from hear.models.gemini import GeminiTextResult, GroundingSource
-from hear.models.session import CurrentLocation, TriggerCause, TriggerReason
+from hear.models.session import (
+    AssistantMessage,
+    CurrentLocation,
+    MessageLocation,
+    TriggerCause,
+    TriggerReason,
+)
 from hear.session import SessionManager, WalkSession
 from hear.testing import FakeGeminiClient, make_geo
 
@@ -269,3 +276,149 @@ def test_last_audio_ended_at_persists_without_creating_row(db_store: HearDB) -> 
     reloaded = db_store.load_latest_active_session("profile:elmo")
     assert reloaded is not None
     assert reloaded.last_audio_ended_at == pytest.approx(5000.0)
+
+
+def test_find_nearby_topics_filters_by_distance_age_owner_session_and_exclusions(
+    db_store: HearDB,
+) -> None:
+    now = 1_750_000_000.0
+
+    def _seed(
+        msg_id: str,
+        *,
+        session_id: str,
+        owner_id: str = "profile:elmo",
+        lat: float,
+        lon: float,
+        age_days: float,
+        topic_summary: str | None,
+    ) -> None:
+        ts = now - age_days * 86400.0
+        snap = SessionSnapshot(
+            session_id=session_id,
+            owner_id=owner_id,
+            profile_id="elmo" if owner_id == "profile:elmo" else "other",
+            started_at=ts,
+            last_active_at=ts,
+            last_trigger_location=None,
+            last_trigger_time=ts,
+            last_audio_ended_at=None,
+        )
+        msg = AssistantMessage(
+            id=msg_id,
+            type="narration",
+            timestamp=ts,
+            location=MessageLocation(lat=lat, lon=lon, short_label=f"Spot {msg_id}"),
+            model="gemini-helium",
+            text=f"Body for {msg_id}",
+        )
+        db_store.save_narration_turn(
+            session=snap,
+            message=msg,
+            prompt_text="Prompt",
+            topic_summary=topic_summary,
+        )
+
+    # Query point: West End Lane, West Hampstead (51.5470, -0.1910)
+    _seed(
+        "near_recent",
+        session_id="s_old1",
+        lat=51.5474,
+        lon=-0.1908,
+        age_days=2.0,
+        topic_summary="W. H. Suttle developing the Greek streets",
+    )
+    _seed(
+        "mid_older",
+        session_id="s_old2",
+        lat=51.5495,
+        lon=-0.1910,
+        age_days=18.0,
+        topic_summary="Fortune Green cemetery and Hampstead vestry",
+    )
+    _seed(
+        "same_session",
+        session_id="s_current",
+        lat=51.5470,
+        lon=-0.1910,
+        age_days=0.01,
+        topic_summary="Already in current walk",
+    )
+    _seed(
+        "too_old",
+        session_id="s_old3",
+        lat=51.5471,
+        lon=-0.1910,
+        age_days=45.0,
+        topic_summary="Expired beyond 30-day lookback",
+    )
+    _seed(
+        "too_far",
+        session_id="s_old4",
+        lat=51.5140,
+        lon=-0.1070,
+        age_days=1.0,
+        topic_summary="Fleet Street far outside sanity radius",
+    )
+    _seed(
+        "other_owner",
+        session_id="s_other",
+        owner_id="profile:other",
+        lat=51.5471,
+        lon=-0.1910,
+        age_days=1.0,
+        topic_summary="Belongs to another profile",
+    )
+    _seed(
+        "no_summary",
+        session_id="s_old5",
+        lat=51.5471,
+        lon=-0.1910,
+        age_days=1.0,
+        topic_summary=None,
+    )
+
+    topics = db_store.find_nearby_topics(
+        "profile:elmo",
+        51.5470,
+        -0.1910,
+        exclude_session_id="s_current",
+        max_radius_meters=1500.0,
+        max_age_seconds=30.0 * 86400.0,
+        limit=10,
+        now=now,
+    )
+    assert [t.message_id for t in topics] == ["near_recent", "mid_older"]
+    assert topics[0].distance_m < topics[1].distance_m
+    assert topics[0].topic_summary == "W. H. Suttle developing the Greek streets"
+
+    # Excluding an already-injected message ID skips it cleanly
+    filtered = db_store.find_nearby_topics(
+        "profile:elmo",
+        51.5470,
+        -0.1910,
+        exclude_session_id="s_current",
+        exclude_message_ids={"near_recent"},
+        max_radius_meters=1500.0,
+        max_age_seconds=30.0 * 86400.0,
+        limit=10,
+        now=now,
+    )
+    assert [t.message_id for t in filtered] == ["mid_older"]
+
+    # Backfill helpers find the missing summary and update it
+    missing = db_store.list_narrations_missing_topic_summary(
+        max_age_seconds=30.0 * 86400.0,
+        owner_id="profile:elmo",
+        now=now,
+    )
+    assert [c.message_id for c in missing] == ["no_summary"]
+    assert db_store.update_topic_summary("no_summary", "Backfilled Decca Studios summary")
+    assert (
+        db_store.list_narrations_missing_topic_summary(
+            max_age_seconds=30.0 * 86400.0,
+            owner_id="profile:elmo",
+            now=now,
+        )
+        == []
+    )

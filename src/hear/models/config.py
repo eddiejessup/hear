@@ -42,5 +42,7 @@ class LensConfig(ConfigModel):
 class AppConfig(ConfigModel):
     gemini: GeminiConfig = Field(default_factory=GeminiConfig)
     triggers: TriggersConfig = Field(default_factory=TriggersConfig)
+    # Optional listener background (home area, interests) injected into system prompt
+    user_profile: str = Field(default="", max_length=2000)
     system_prompt: str = ""
     lenses: list[LensConfig] = Field(default_factory=list)

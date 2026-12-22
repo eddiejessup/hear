@@ -286,6 +286,7 @@ export function createDrawersController({
     document.getElementById("cfgMinDist").value = t.min_distance_meters ?? 120;
     document.getElementById("cfgMinCooldown").value = t.min_cooldown_seconds ?? 5;
     document.getElementById("cfgMaxSilence").value = t.max_silence_seconds ?? 200;
+    document.getElementById("cfgUserProfile").value = state.currentConfig.user_profile || "";
     document.getElementById("cfgSystemPrompt").value = state.currentConfig.system_prompt || "";
 
     renderConfigLenses(state.currentConfig.lenses || []);
@@ -645,6 +646,7 @@ export function createDrawersController({
       200
     );
 
+    updated.user_profile = document.getElementById("cfgUserProfile").value;
     updated.system_prompt = document.getElementById("cfgSystemPrompt").value;
 
     const lensItems = document.querySelectorAll("#cfgLensesList .lens-editor-item");

@@ -41,13 +41,20 @@ def test_profile_config_inherits_default_saves_and_resets_without_touching_yaml(
     assert not has_custom
 
     # Saving profile config persists in SQLite and never writes config.yaml
-    mgr.save_for_profile("elmo", AppConfig(system_prompt="Elmo custom prompt"))
+    mgr.save_for_profile(
+        "elmo",
+        AppConfig(
+            system_prompt="Elmo custom prompt",
+            user_profile="Lives in West Hampstead; interested in urban history.",
+        ),
+    )
     assert "Deploy default" in cfg_path.read_text(encoding="utf-8")
 
     # Simulate fresh process with same DB -> custom profile config survives
     mgr2 = ConfigManager(cfg_path, store=db_store)
     cfg2, has_custom2 = mgr2.get_with_meta("elmo")
     assert cfg2.system_prompt == "Elmo custom prompt"
+    assert cfg2.user_profile == "Lives in West Hampstead; interested in urban history."
     assert has_custom2
 
     # Anonymous requests still see deploy default

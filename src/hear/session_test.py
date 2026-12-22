@@ -816,3 +816,124 @@ def test_projected_narration_turn_splits_target_and_trigger_locations(tmp_path: 
     assert payload["projected_lookahead_s"] == pytest.approx(22.0)
     assert payload["trigger_lat"] == pytest.approx(51.54970)
     assert payload["trigger_lon"] == pytest.approx(-0.18200)
+
+
+def test_build_system_prompt_includes_listener_profile_and_topic_protocol() -> None:
+    multi_cfg = AppConfig(
+        system_prompt="Base rules.",
+        user_profile="Lives in West Hampstead; enjoys urbanism.",
+        lenses=[
+            LensConfig(id="arch", name="Arch", prompt="Arch prompt"),
+            LensConfig(id="eco", name="Eco", prompt="Eco prompt"),
+        ],
+    )
+    multi_prompt = WalkSession.build_system_prompt(multi_cfg)
+    assert "LISTENER PROFILE" in multi_prompt
+    assert "Lives in West Hampstead; enjoys urbanism." in multi_prompt
+    assert "LENS: <lens_id>" in multi_prompt
+    assert "TOPIC:" in multi_prompt
+
+    single_cfg = AppConfig(
+        system_prompt="Base rules.",
+        user_profile="",
+        lenses=[LensConfig(id="arch", name="Arch", prompt="Arch prompt")],
+    )
+    single_prompt = WalkSession.build_system_prompt(single_cfg)
+    assert "LISTENER PROFILE" not in single_prompt
+    assert "LENS SELECTION:" not in single_prompt
+    assert "TOPIC HEADER:" in single_prompt
+
+
+def test_parse_narration_headers_handles_both_orders_and_single_header() -> None:
+    lenses = [
+        LensConfig(id="arch", name="Architecture", prompt="Arch"),
+        LensConfig(id="eco", name="Ecology", prompt="Eco"),
+    ]
+
+    # Standard LENS then TOPIC
+    lens, topic, body = WalkSession.parse_narration_headers(
+        "LENS: eco\nTOPIC: Street trees along West End Lane\n\nLook at the plane trees here.",
+        lenses,
+    )
+    assert lens.id == "eco"
+    assert topic == "Street trees along West End Lane"
+    assert body == "Look at the plane trees here."
+
+    # Reversed order (TOPIC then LENS) with markdown emphasis
+    lens2, topic2, body2 = WalkSession.parse_narration_headers(
+        "**TOPIC:** *Decca Studios Beatles audition*\n"
+        "LENS: arch\n\n"
+        "Broadhurst Gardens hides a lot.",
+        lenses,
+    )
+    assert lens2.id == "arch"
+    assert topic2 == "Decca Studios Beatles audition"
+    assert body2 == "Broadhurst Gardens hides a lot."
+
+    # Single-lens turn with only TOPIC header
+    lens3, topic3, body3 = WalkSession.parse_narration_headers(
+        "TOPIC: Sherriff Road railway cutting\n\nNotice the brick retaining wall.",
+        [lenses[0]],
+    )
+    assert lens3.id == "arch"
+    assert topic3 == "Sherriff Road railway cutting"
+    assert body3 == "Notice the brick retaining wall."
+
+
+def test_cross_session_nearby_topics_injected_once_per_walk_and_persisted(
+    tmp_path: Path,
+) -> None:
+    store = HearDB(tmp_path / "hear.db")
+    cfg = AppConfig(
+        lenses=[
+            LensConfig(id="arch", name="Arch", prompt="Arch"),
+            LensConfig(id="eco", name="Eco", prompt="Eco"),
+        ]
+    )
+    geo = make_geo(short_label="West End Lane, West Hampstead")
+
+    # Walk 1: model emits LENS + TOPIC; topic_summary is stripped from text and saved to SQLite
+    walk1_gemini = FakeGeminiClient(
+        [
+            GeminiTextResult(
+                text=(
+                    "LENS: arch\n"
+                    "TOPIC: W. H. Suttle developing the Greek streets\n\n"
+                    "Agamemnon and Ajax Roads were built by W. H. Suttle."
+                ),
+                search_queries=[],
+                sources=[],
+            )
+        ]
+    )
+    walk1 = WalkSession(owner_id="profile:elmo", store=store, gemini=walk1_gemini)
+    msg1 = asyncio.run(walk1.execute_narration_turn(cfg, 51.5470, -0.1910, None, geo))
+    assert msg1.text == "Agamemnon and Ajax Roads were built by W. H. Suttle."
+    assert "TOPIC:" not in msg1.text
+
+    # Walk 2 (new session nearby): first stop injects walk 1's topic; second stop deduplicates it
+    walk2_gemini = FakeGeminiClient(
+        [
+            GeminiTextResult(
+                text="LENS: eco\nTOPIC: London plane trees on West End Lane\n\nFresh stop one.",
+                search_queries=[],
+                sources=[],
+            ),
+            GeminiTextResult(
+                text="LENS: eco\nTOPIC: Railway embankment wildflowers\n\nFresh stop two.",
+                search_queries=[],
+                sources=[],
+            ),
+        ]
+    )
+    walk2 = WalkSession(owner_id="profile:elmo", store=store, gemini=walk2_gemini)
+    asyncio.run(walk2.execute_narration_turn(cfg, 51.5475, -0.1910, None, geo))
+    asyncio.run(walk2.execute_narration_turn(cfg, 51.5480, -0.1910, None, geo))
+
+    first_prompt = str(walk2_gemini.text_calls[0]["prompt"])
+    second_prompt = str(walk2_gemini.text_calls[1]["prompt"])
+    assert "Previously covered nearby" in first_prompt
+    assert "W. H. Suttle developing the Greek streets" in first_prompt
+    assert "m away):" in first_prompt
+    # Already injected in turn 1 of walk2 -> should not be repeated in turn 2
+    assert "W. H. Suttle developing the Greek streets" not in second_prompt

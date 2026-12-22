@@ -14,6 +14,7 @@ from typing import Any, Literal, Protocol
 
 from hear.db import (
     HearDB,
+    NearbyTopic,
     PersistedSessionState,
     SessionSnapshot,
     format_location_trigger_header,
@@ -94,9 +95,21 @@ MAX_CANDIDATE_LENSES = 3
 MAX_LENS_STREAK = 3
 # Distinct recently chosen lenses excluded when sampling fresh options
 _RECENT_LENS_COOLDOWN = 3
+# Max nearby past topic summaries injected into a single narration prompt
+NEARBY_TOPICS_MAX_COUNT = 10
+# Lookback window (days) for cross-session nearby topic deduplication
+NEARBY_TOPICS_LOOKBACK_DAYS = 30
+# Sanity-check distance cap (meters) for cross-session nearby topic lookups
+NEARBY_TOPICS_MAX_RADIUS_METERS = 1500.0
+# Max character length persisted for a single topic summary
+MAX_TOPIC_SUMMARY_CHARS = 180
 _SAFE_ID_RE = re.compile(r"[^a-z0-9_-]+")
 _LENS_HEADER_RE = re.compile(
     r"^\s*(?:[*_`#>\s]*)LENS(?:\s+ID)?\s*:\s*(.+?)\s*$",
+    re.IGNORECASE,
+)
+_TOPIC_HEADER_RE = re.compile(
+    r"^\s*(?:[*_`#>\s]*)TOPIC(?:\s+SUMMARY)?\s*:\s*(.+?)\s*$",
     re.IGNORECASE,
 )
 _OWNER_PROFILE_PREFIX = "profile:"
@@ -263,6 +276,8 @@ class WalkSession:
         self._device_playback: dict[str, DevicePlaybackState] = {}
         self._last_recorded_loc: tuple[float, float, float] | None = None
         self._gen_latency_ema_s: float = PROJECTION_DEFAULT_GEN_SECONDS
+        # Past topic message IDs already injected into this walk's conversation context
+        self._injected_topic_ids: set[str] = set()
         self.reset(persist_deactivate=False)
 
     @classmethod
@@ -317,6 +332,7 @@ class WalkSession:
             for dev_id, pb in self._device_playback.items()
         }
         self._last_recorded_loc = None
+        self._injected_topic_ids = set()
 
     async def reset_async(self) -> str:
         """Mark the previous session inactive off the event loop, then reset in-memory state."""
@@ -688,6 +704,7 @@ class WalkSession:
     @classmethod
     def build_system_prompt(cls, config: AppConfig) -> str:
         base = config.system_prompt.strip()
+        user_profile = config.user_profile.strip()
         lenses = cls.active_lenses(config)
         lens_lines = "\n".join(
             f"- {lens.id} ({lens.name}): {lens.prompt.strip()}" for lens in lenses
@@ -695,6 +712,12 @@ class WalkSession:
         sections: list[str] = []
         if base:
             sections.append(base)
+        if user_profile:
+            sections.append(
+                "LISTENER PROFILE (background context for calibrating depth and local "
+                "familiarity — never force references or awkward analogies to it):\n"
+                f"{user_profile}"
+            )
         sections.append(f"AVAILABLE LENSES:\n{lens_lines}")
         if len(lenses) > 1:
             sections.append(
@@ -705,10 +728,20 @@ class WalkSession:
                 "thread; switch to a `Switch Candidate` when a fresh angle fits better.\n"
                 "- Choose your lens first, then run at most 1–2 focused searches for that chosen "
                 "lens to verify specific local facts or names—avoid broad or repetitive queries.\n"
-                "- Start location-triggered replies with one exact line:\n"
+                "- Start location-triggered replies with two exact header lines:\n"
                 "  LENS: <lens_id>\n"
+                "  TOPIC: <6-10 word headline of the specific local subject or landmark>\n"
                 "  followed by a blank line and the spoken commentary.\n"
-                "- On direct user chat messages, reply naturally without a `LENS:` header."
+                "- On direct user chat messages, reply naturally without `LENS:` or `TOPIC:` "
+                "headers."
+            )
+        else:
+            sections.append(
+                "TOPIC HEADER:\n"
+                "- Start location-triggered replies with one exact line:\n"
+                "  TOPIC: <6-10 word headline of the specific local subject or landmark>\n"
+                "  followed by a blank line and the spoken commentary.\n"
+                "- On direct user chat messages, reply naturally without a `TOPIC:` header."
             )
         return "\n\n".join(sections)
 
@@ -792,37 +825,95 @@ class WalkSession:
         return self.select_lens_menu(config, max_count=max_count).candidates
 
     @staticmethod
+    def _clean_topic_summary(raw_value: str) -> str | None:
+        collapsed = " ".join(raw_value.strip(" \t\r\n`*_\"'").split())
+        if not collapsed:
+            return None
+        return collapsed[:MAX_TOPIC_SUMMARY_CHARS]
+
+    @classmethod
+    def parse_narration_headers(
+        cls,
+        raw_text: str,
+        candidates: list[LensConfig],
+        *,
+        fallback_catalog: list[LensConfig] | None = None,
+    ) -> tuple[LensConfig, str | None, str]:
+        """Extract and strip leading `LENS:` and `TOPIC:` headers from a narration reply."""
+        if not candidates:
+            raise ValueError("candidates must contain at least one lens")
+        stripped = raw_text.strip()
+        if not stripped:
+            return candidates[0], None, stripped
+
+        lines = stripped.splitlines()
+        raw_lens_token: str | None = None
+        topic_summary: str | None = None
+        idx = 0
+
+        # Accept LENS and TOPIC headers in either order, with optional blank lines between them
+        while idx < len(lines):
+            line = lines[idx]
+            if not line.strip():
+                idx += 1
+                continue
+            lens_match = _LENS_HEADER_RE.match(line) if raw_lens_token is None else None
+            if lens_match is not None:
+                raw_lens_token = lens_match.group(1).strip().strip("`*_\"'()[].,:")
+                idx += 1
+                continue
+            topic_match = _TOPIC_HEADER_RE.match(line) if topic_summary is None else None
+            if topic_match is not None:
+                topic_summary = cls._clean_topic_summary(topic_match.group(1))
+                idx += 1
+                continue
+            break
+
+        if raw_lens_token is None and topic_summary is None:
+            return candidates[0], None, stripped
+
+        body = "\n".join(lines[idx:]).strip()
+        if not body:
+            return candidates[0], None, stripped
+
+        chosen_lens = candidates[0]
+        if raw_lens_token is not None:
+            token_lower = raw_lens_token.lower()
+            search_groups = [candidates]
+            if fallback_catalog:
+                search_groups.append(fallback_catalog)
+            matched = False
+            for group in search_groups:
+                for lens in group:
+                    if lens.id.lower() == token_lower:
+                        chosen_lens = lens
+                        matched = True
+                        break
+                if matched:
+                    break
+                for lens in group:
+                    if lens.name.lower() == token_lower:
+                        chosen_lens = lens
+                        matched = True
+                        break
+                if matched:
+                    break
+        return chosen_lens, topic_summary, body
+
+    @classmethod
     def parse_chosen_lens(
+        cls,
         raw_text: str,
         candidates: list[LensConfig],
         *,
         fallback_catalog: list[LensConfig] | None = None,
     ) -> tuple[LensConfig, str]:
-        if not candidates:
-            raise ValueError("candidates must contain at least one lens")
-        stripped = raw_text.strip()
-        first_line, sep, rest = stripped.partition("\n")
-        match = _LENS_HEADER_RE.match(first_line)
-        if not match or not sep:
-            return candidates[0], stripped
-
-        body = rest.strip()
-        if not body:
-            return candidates[0], stripped
-
-        raw_token = match.group(1).strip().strip("`*_\"'()[].,:")
-        token_lower = raw_token.lower()
-        search_groups = [candidates]
-        if fallback_catalog:
-            search_groups.append(fallback_catalog)
-        for group in search_groups:
-            for lens in group:
-                if lens.id.lower() == token_lower:
-                    return lens, body
-            for lens in group:
-                if lens.name.lower() == token_lower:
-                    return lens, body
-        return candidates[0], body
+        chosen_lens, _, body = cls.parse_narration_headers(
+            raw_text,
+            candidates,
+            fallback_catalog=fallback_catalog,
+        )
+        return chosen_lens, body
 
     def compute_trigger_status(
         self,
@@ -921,7 +1012,33 @@ class WalkSession:
         )
 
     @staticmethod
+    def _format_topic_age(age_seconds: float) -> str:
+        clamped = max(0.0, age_seconds)
+        if clamped < 3600.0:
+            return "<1h ago"
+        if clamped < 86400.0:
+            return f"{int(clamped // 3600.0)}h ago"
+        return f"{max(1, int(clamped // 86400.0))}d ago"
+
+    @classmethod
+    def _format_nearby_topics_block(cls, nearby_topics: list[NearbyTopic], *, now: float) -> str:
+        if not nearby_topics:
+            return ""
+        lines = [
+            (
+                "Previously covered nearby "
+                "(prefer fresh topics; older ones are fine from a genuinely new angle):"
+            )
+        ]
+        for topic in nearby_topics:
+            age_label = cls._format_topic_age(now - topic.ts)
+            dist_label = f"~{round(topic.distance_m)}m away"
+            lines.append(f"- {age_label} ({dist_label}): {topic.topic_summary}")
+        return "\n".join(lines) + "\n\n"
+
+    @classmethod
     def build_narration_prompt(
+        cls,
         lat: float,
         lon: float,
         heading: float | None,
@@ -934,6 +1051,8 @@ class WalkSession:
         current_streak: int = 0,
         speed_mps: float | None = None,
         projected: ProjectedLocation | None = None,
+        nearby_topics: list[NearbyTopic] | None = None,
+        now: float | None = None,
     ) -> str:
         if not lenses:
             raise ValueError("lenses must contain at least one lens")
@@ -976,12 +1095,17 @@ class WalkSession:
             f"Coordinates: {target_lat:.5f}, {target_lon:.5f}"
             f"{coords_suffix}{heading_str}{speed_str}\n"
         )
+        nearby_block = cls._format_nearby_topics_block(
+            nearby_topics or [],
+            now=now if now is not None else time.time(),
+        )
         header = (
             f"{format_location_trigger_header(target_geo.short_label)}\n"
             f"{coords_line}"
             f"{coming_from_line}"
             f"{motion_line}"
             f"Full address context: {target_geo.full_address}\n\n"
+            f"{nearby_block}"
         )
 
         if len(lenses) == 1:
@@ -1079,6 +1203,7 @@ class WalkSession:
         lens_menu = self.select_lens_menu(config)
         candidate_lenses = lens_menu.candidates
         chosen_lens = candidate_lenses[0]
+        topic_summary: str | None = None
         message_id = uuid.uuid4().hex[:10]
         target_lat = projected.lat if projected is not None else lat
         target_lon = projected.lon if projected is not None else lon
@@ -1096,9 +1221,9 @@ class WalkSession:
             location=target_geo.short_label,
         )
 
-        def _extract_lens(raw_text: str) -> str:
-            nonlocal chosen_lens
-            chosen_lens, cleaned = self.parse_chosen_lens(
+        def _extract_headers(raw_text: str) -> str:
+            nonlocal chosen_lens, topic_summary
+            chosen_lens, topic_summary, cleaned = self.parse_narration_headers(
                 raw_text,
                 candidate_lenses,
                 fallback_catalog=active_lenses,
@@ -1106,6 +1231,7 @@ class WalkSession:
             logger.debug(
                 "narration_lens_selected",
                 lens=chosen_lens.id,
+                topic_summary=topic_summary,
                 words=len(cleaned.split()),
             )
             return cleaned
@@ -1139,6 +1265,22 @@ class WalkSession:
             )
             elapsed_seconds = max(0.0, time.time() - self.last_trigger_location.timestamp)
 
+        prompt_now = time.time()
+        nearby_topics: list[NearbyTopic] = []
+        if self._store is not None:
+            nearby_topics = await asyncio.to_thread(
+                self._store.find_nearby_topics,
+                self.owner_id,
+                target_lat,
+                target_lon,
+                exclude_session_id=self.session_id,
+                exclude_message_ids=self._injected_topic_ids,
+                max_radius_meters=NEARBY_TOPICS_MAX_RADIUS_METERS,
+                max_age_seconds=NEARBY_TOPICS_LOOKBACK_DAYS * 86400.0,
+                limit=NEARBY_TOPICS_MAX_COUNT,
+                now=prompt_now,
+            )
+
         location_prompt = self.build_narration_prompt(
             lat=lat,
             lon=lon,
@@ -1152,6 +1294,8 @@ class WalkSession:
             current_streak=lens_menu.current_streak,
             speed_mps=self.resolve_speed(device_id=device_id),
             projected=projected,
+            nearby_topics=nearby_topics,
+            now=prompt_now,
         )
         if on_phase is not None:
             await on_phase("researching", {"short_label": geo.short_label})
@@ -1159,9 +1303,11 @@ class WalkSession:
             config,
             location_prompt,
             device_id=device_id,
-            transform_text=_extract_lens if len(active_lenses) > 1 else None,
+            transform_text=_extract_headers,
             on_text_ready=_on_text_ready if on_phase is not None else None,
         )
+        if nearby_topics:
+            self._injected_topic_ids.update(topic.message_id for topic in nearby_topics)
 
         self.last_trigger_location = TriggerLocation(
             lat=lat,
@@ -1188,8 +1334,13 @@ class WalkSession:
                 prompt_text=location_prompt,
                 llm_latency_ms=turn.llm_latency_ms,
                 tts_latency_ms=turn.tts_latency_ms,
+                topic_summary=topic_summary,
             )
-        projection_log_fields: dict[str, object] = {"projected": projected is not None}
+        projection_log_fields: dict[str, object] = {
+            "projected": projected is not None,
+            "nearby_topic_count": len(nearby_topics),
+            "topic_summary": topic_summary,
+        }
         if projected is not None:
             projection_log_fields.update(
                 {

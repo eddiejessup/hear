@@ -5,7 +5,7 @@ import math
 import sqlite3
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -225,6 +225,51 @@ class PersistedSessionState:
     last_audio_ended_at: float | None
     ui_messages: list[UIMessage] = field(default_factory=list)
     gemini_contents: list[GeminiContent] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class NearbyTopic:
+    # Unique ID of the past narration message
+    message_id: str
+    # Short headline summary of what was covered in the narration
+    topic_summary: str
+    # Stored target latitude of the past narration
+    lat: float
+    # Stored target longitude of the past narration
+    lon: float
+    # Unix timestamp when the past narration was recorded
+    ts: float
+    # Great-circle distance in meters from the query point
+    distance_m: float
+    # Reverse-geocoded short place label, if available
+    short_label: str | None = None
+
+
+@dataclass(frozen=True)
+class NarrationTopicCandidate:
+    # Unique ID of the narration message missing a topic summary
+    message_id: str
+    # Owner identifier (profile or anonymous device)
+    owner_id: str
+    # Unix timestamp when the narration was recorded
+    ts: float
+    # Reverse-geocoded short place label, if available
+    short_label: str | None
+    # Chosen lens ID for the narration, if available
+    lens_id: str | None
+    # Spoken narration text to summarize
+    text: str
+
+
+def _haversine_meters(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Calculate great-circle distance in meters between two (lat, lon) points."""
+    earth_radius_m = 6371000.0
+    phi1 = math.radians(lat1)
+    phi2 = math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dlambda = math.radians(lon2 - lon1)
+    a = math.sin(dphi / 2.0) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2.0) ** 2
+    return 2.0 * earth_radius_m * math.atan2(math.sqrt(a), math.sqrt(1.0 - a))
 
 
 def format_location_trigger_header(short_label: str | None) -> str:
@@ -1050,3 +1095,157 @@ class HearDB:
                 d["payload"] = _safe_json_loads(d.pop("payload_json", "{}"), {})
                 result.append(d)
             return result
+
+    def find_nearby_topics(
+        self,
+        owner_id: str,
+        lat: float,
+        lon: float,
+        *,
+        exclude_session_id: str | None = None,
+        exclude_message_ids: Collection[str] = (),
+        max_radius_meters: float = 1500.0,
+        max_age_seconds: float = 30.0 * 86400.0,
+        limit: int = 10,
+        now: float | None = None,
+    ) -> list[NearbyTopic]:
+        """Return up to `limit` nearest recent narration topic summaries for `owner_id`."""
+        if limit <= 0 or max_radius_meters <= 0.0 or max_age_seconds <= 0.0:
+            return []
+
+        ref_ts = now if now is not None else time.time()
+        min_ts = ref_ts - max_age_seconds
+
+        # Coarse degree bounding box for the SQLite geo index before exact Haversine filtering
+        lat_delta = max_radius_meters / 111_320.0
+        min_lat = max(-90.0, lat - lat_delta)
+        max_lat = min(90.0, lat + lat_delta)
+        cos_lat = max(0.01, math.cos(math.radians(lat)))
+        lon_delta = min(180.0, max_radius_meters / (111_320.0 * cos_lat))
+
+        clauses = [
+            "owner_id = ?",
+            "type = 'narration'",
+            "lat IS NOT NULL",
+            "lon IS NOT NULL",
+            "lat BETWEEN ? AND ?",
+            "ts >= ?",
+            "topic_summary IS NOT NULL",
+            "TRIM(topic_summary) != ''",
+        ]
+        params: list[object] = [owner_id, min_lat, max_lat, min_ts]
+
+        # Skip SQL longitude bounds near the antimeridian so wrap-around points aren't dropped
+        if lon - lon_delta >= -180.0 and lon + lon_delta <= 180.0:
+            clauses.append("lon BETWEEN ? AND ?")
+            params.extend([lon - lon_delta, lon + lon_delta])
+
+        if exclude_session_id:
+            clauses.append("session_id != ?")
+            params.append(exclude_session_id)
+
+        excluded_ids = set(exclude_message_ids)
+        with self._lock:
+            conn = self._connect()
+            rows = conn.execute(
+                f"""
+                SELECT id, topic_summary, lat, lon, ts, short_label
+                FROM messages
+                WHERE {" AND ".join(clauses)}
+                """,
+                params,
+            ).fetchall()
+
+        matches: list[NearbyTopic] = []
+        for row in rows:
+            msg_id = str(row["id"])
+            if msg_id in excluded_ids:
+                continue
+            row_lat = float(row["lat"])
+            row_lon = float(row["lon"])
+            dist_m = _haversine_meters(lat, lon, row_lat, row_lon)
+            if dist_m > max_radius_meters:
+                continue
+            summary = str(row["topic_summary"]).strip()
+            if not summary:
+                continue
+            matches.append(
+                NearbyTopic(
+                    message_id=msg_id,
+                    topic_summary=summary,
+                    lat=row_lat,
+                    lon=row_lon,
+                    ts=float(row["ts"]),
+                    distance_m=dist_m,
+                    short_label=row["short_label"],
+                )
+            )
+
+        matches.sort(key=lambda item: (item.distance_m, -item.ts))
+        return matches[:limit]
+
+    def list_narrations_missing_topic_summary(
+        self,
+        *,
+        max_age_seconds: float | None = None,
+        owner_id: str | None = None,
+        limit: int | None = None,
+        now: float | None = None,
+    ) -> list[NarrationTopicCandidate]:
+        """Return past narration rows whose `topic_summary` is unset, newest first."""
+        clauses = [
+            "type = 'narration'",
+            "(topic_summary IS NULL OR TRIM(topic_summary) = '')",
+            "TRIM(text) != ''",
+        ]
+        params: list[object] = []
+        if max_age_seconds is not None:
+            ref_ts = now if now is not None else time.time()
+            clauses.append("ts >= ?")
+            params.append(ref_ts - max_age_seconds)
+        if owner_id:
+            clauses.append("owner_id = ?")
+            params.append(owner_id)
+
+        limit_clause = ""
+        if limit is not None:
+            limit_clause = " LIMIT ?"
+            params.append(limit)
+
+        with self._lock:
+            conn = self._connect()
+            rows = conn.execute(
+                f"""
+                SELECT id, owner_id, ts, short_label, lens_id, text
+                FROM messages
+                WHERE {" AND ".join(clauses)}
+                ORDER BY ts DESC{limit_clause}
+                """,
+                params,
+            ).fetchall()
+
+        return [
+            NarrationTopicCandidate(
+                message_id=str(row["id"]),
+                owner_id=str(row["owner_id"]),
+                ts=float(row["ts"]),
+                short_label=row["short_label"],
+                lens_id=row["lens_id"],
+                text=str(row["text"]),
+            )
+            for row in rows
+        ]
+
+    def update_topic_summary(self, message_id: str, topic_summary: str) -> bool:
+        """Persist a cleaned `topic_summary` onto an existing message row."""
+        cleaned = topic_summary.strip()
+        if not message_id or not cleaned:
+            return False
+        with self._lock:
+            conn = self._connect()
+            with conn:
+                cur = conn.execute(
+                    "UPDATE messages SET topic_summary = ? WHERE id = ?",
+                    (cleaned, message_id),
+                )
+                return cur.rowcount > 0

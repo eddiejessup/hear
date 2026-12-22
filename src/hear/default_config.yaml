@@ -12,6 +12,7 @@ triggers:
   min_cooldown_seconds: 5
   max_silence_seconds: 200
   min_drift_for_silence_trigger_meters: 15
+user_profile: ""
 system_prompt: |-
   You are a sharp, perceptive, lightly humorous walking companion talking with the user in real time across a single continuous walk.
 
