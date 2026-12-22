@@ -69,6 +69,7 @@ from hear.session import (
     sanitize_device_id,
     sanitize_profile_id,
 )
+from hear.weather import WeatherService
 
 logger = get_logger(__name__)
 
@@ -92,6 +93,7 @@ class AppContainer:
     events: EventLogger
     config_manager: ConfigManager
     geo: GeoService
+    weather: WeatherService
     gemini: GeminiClient
     session_manager: SessionManager
     debug: RuntimeDebugProvider
@@ -107,6 +109,7 @@ def build_container(
     allow_unauthenticated: bool | None = None,
     gemini_api_key: str | None = None,
     geo: GeoService | None = None,
+    weather: WeatherService | None = None,
     gemini: GeminiClient | None = None,
 ) -> AppContainer:
     if paths is not None:
@@ -131,6 +134,7 @@ def build_container(
     events = EventLogger(store=store)
     cfg_mgr = ConfigManager(resolved_paths.config_path, store=store)
     geo_svc = geo or GeoService(event_logger=events)
+    weather_svc = weather or WeatherService()
     gemini_client = gemini or GeminiClient(
         audio_dir=resolved_paths.audio_dir,
         api_key=gemini_api_key,
@@ -152,6 +156,7 @@ def build_container(
         events=events,
         config_manager=cfg_mgr,
         geo=geo_svc,
+        weather=weather_svc,
         gemini=gemini_client,
         session_manager=sessions,
         debug=debug,
@@ -436,6 +441,10 @@ def create_app(
                 await c.geo.close()
             except Exception as exc:  # noqa: BLE001
                 logger.warning("shutdown_close_failed", component="geo", error=str(exc))
+            try:
+                await c.weather.close()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("shutdown_close_failed", component="weather", error=str(exc))
             try:
                 await c.gemini.close()
             except Exception as exc:  # noqa: BLE001
@@ -723,13 +732,17 @@ def create_app(
                 device_id=identity.device_id,
             )
             if projected is not None:
-                geo, projected_geo = await asyncio.gather(
+                geo, projected_geo, weather_ctx = await asyncio.gather(
                     c.geo.reverse_geocode(lat, lon),
                     c.geo.reverse_geocode(projected.lat, projected.lon),
+                    c.weather.get_weather(projected.lat, projected.lon),
                 )
                 projected = replace(projected, geo=projected_geo)
             else:
-                geo = await c.geo.reverse_geocode(lat, lon)
+                geo, weather_ctx = await asyncio.gather(
+                    c.geo.reverse_geocode(lat, lon),
+                    c.weather.get_weather(lat, lon),
+                )
             msg_record = await session.execute_narration_turn(
                 config=cfg,
                 lat=lat,
@@ -740,6 +753,7 @@ def create_app(
                 device_id=identity.device_id,
                 on_phase=on_phase,
                 projected=projected,
+                weather=weather_ctx,
             )
             return NarrateResponse(
                 message=msg_record,

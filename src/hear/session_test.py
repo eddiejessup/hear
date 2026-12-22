@@ -21,6 +21,7 @@ from hear.session import (
     sanitize_profile_id,
 )
 from hear.testing import FakeGeminiClient, make_geo
+from hear.weather import WeatherContext
 
 
 def test_identity_sanitization() -> None:
@@ -937,3 +938,24 @@ def test_cross_session_nearby_topics_injected_once_per_walk_and_persisted(
     assert "m away):" in first_prompt
     # Already injected in turn 1 of walk2 -> should not be repeated in turn 2
     assert "W. H. Suttle developing the Greek streets" not in second_prompt
+
+
+def test_build_narration_prompt_includes_local_time_and_weather_context() -> None:
+    geo = make_geo(short_label="West End Lane, West Hampstead")
+    lenses = [LensConfig(id="eco", name="Eco", prompt="Eco")]
+    weather = WeatherContext(
+        temperature_c=6.6,
+        condition="overcast",
+        is_day=True,
+        timezone_name="Europe/London",
+    )
+    prompt = WalkSession.build_narration_prompt(
+        lat=51.5470,
+        lon=-0.1910,
+        heading=None,
+        geo=geo,
+        lenses=lenses,
+        weather=weather,
+        now=1766399100.0,  # 2025-12-22 10:25:00 UTC (GMT)
+    )
+    assert "Context: Mon 22 Dec, 10:25 | 7°C, overcast" in prompt

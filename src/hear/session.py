@@ -44,6 +44,7 @@ from hear.models.session import (
     UIMessage,
     UserChatMessage,
 )
+from hear.weather import WeatherContext, format_local_context_line
 
 # LRU cap on concurrent in-memory WalkSession instances
 MAX_ACTIVE_SESSIONS = 64
@@ -1052,6 +1053,7 @@ class WalkSession:
         speed_mps: float | None = None,
         projected: ProjectedLocation | None = None,
         nearby_topics: list[NearbyTopic] | None = None,
+        weather: WeatherContext | None = None,
         now: float | None = None,
     ) -> str:
         if not lenses:
@@ -1095,15 +1097,18 @@ class WalkSession:
             f"Coordinates: {target_lat:.5f}, {target_lon:.5f}"
             f"{coords_suffix}{heading_str}{speed_str}\n"
         )
+        ref_now = now if now is not None else time.time()
+        context_line = f"{format_local_context_line(weather, now=ref_now)}\n"
         nearby_block = cls._format_nearby_topics_block(
             nearby_topics or [],
-            now=now if now is not None else time.time(),
+            now=ref_now,
         )
         header = (
             f"{format_location_trigger_header(target_geo.short_label)}\n"
             f"{coords_line}"
             f"{coming_from_line}"
             f"{motion_line}"
+            f"{context_line}"
             f"Full address context: {target_geo.full_address}\n\n"
             f"{nearby_block}"
         )
@@ -1197,6 +1202,7 @@ class WalkSession:
         device_id: str | None = None,
         on_phase: PhaseCallback | None = None,
         projected: ProjectedLocation | None = None,
+        weather: WeatherContext | None = None,
     ) -> AssistantMessage:
         effective_cause = trigger_cause or TriggerCause(reason=TriggerReason.MANUAL)
         active_lenses = self.active_lenses(config)
@@ -1295,6 +1301,7 @@ class WalkSession:
             speed_mps=self.resolve_speed(device_id=device_id),
             projected=projected,
             nearby_topics=nearby_topics,
+            weather=weather,
             now=prompt_now,
         )
         if on_phase is not None:

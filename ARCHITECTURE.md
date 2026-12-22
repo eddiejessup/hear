@@ -12,7 +12,7 @@ A walk is represented as a single continuous multi-turn Gemini conversation (`Wa
 GPS trigger (or manual tap)
   │
   ▼
-1. Reverse geocode (lat, lon → street / neighbourhood / full address)
+1. Reverse geocode (lat, lon → street / neighbourhood / full address) + cached local time & weather (Open-Meteo, fail-open)
   │
   ▼
 2. Lens state machine + nearby past-topic lookup (from prior walks in SQLite)
@@ -88,6 +88,7 @@ Each narration turn appends a compact user message (`WalkSession.build_narration
 Coordinates: 51.51410, -0.10684 (projected ~22s ahead) | Heading: E (90°) | Speed: 1.4 m/s
 Coming from: Fleet Street, City of London (~31m behind)
 Motion: +145m in 110s | trigger: distance (145m >= 120m)
+Context: Tue 22 Dec, 10:25 | 7°C, light rain
 Full address context: 120 Fleet Street, Temple, City of London, Greater London, UK
 
 Previously covered nearby (prefer fresh topics; older ones are fine from a genuinely new angle):
@@ -97,7 +98,7 @@ Current Lens: toponymy_lore (1 stop)
 Switch Candidates: urban_ecology, commerce_capital
 ```
 
-When the walker is moving steadily along a consistent heading, Hear projects a lookahead **target location** along their direction of travel (scaled by recent generation latency plus an opening-sentence buffer, and skipped during turns or stationary triggers) and presents that target as the turn's primary location with the actual **trigger location** noted as `Coming from:`. Feed cards and persisted narration messages store the target location, while `last_trigger_location` and the live GPS header remain anchored on the actual trigger coordinates (which are also recorded on `narration_completed` events for analysis).
+When the walker is moving steadily along a consistent heading, Hear projects a lookahead **target location** along their direction of travel (scaled by recent generation latency plus an opening-sentence buffer, and skipped during turns or stationary triggers) and presents that target as the turn's primary location with the actual **trigger location** noted as `Coming from:`. Feed cards and persisted narration messages store the target location, while `last_trigger_location` and the live GPS header remain anchored on the actual trigger coordinates (which are also recorded on `narration_completed` events for analysis). A compact `Context:` line provides local date, time, and current weather (resolved via a cached, fail-open Open-Meteo call run in parallel with reverse geocoding, falling back to UTC time if unavailable).
 
 **Cross-session nearby topic memory:** Before each narration turn, Hear queries SQLite for the nearest recent narration `topic_summary` entries from *prior* sessions for the same owner (within a rolling lookback window and generous distance sanity cap, anchored on the turn's target coordinates). Topics already injected earlier in the active walk are excluded so adjacent stops don't repeat the same list. Including relative age and distance lets the model strongly avoid repeating recent stories while staying free to revisit older ones from a fresh angle.
 
