@@ -577,7 +577,8 @@ class HearDB:
                 self._profile_ids_cache = self._profile_ids_cache - {profile_id}
             return deleted
 
-    def load_profile_config(self, profile_id: str) -> AppConfig | None:
+    def load_profile_config_overrides(self, profile_id: str) -> dict[str, Any] | None:
+        """Load the raw sparse override dict persisted for a profile, or None if unset."""
         with self._lock:
             conn = self._connect()
             row = conn.execute(
@@ -587,18 +588,20 @@ class HearDB:
             if row is None or row["config_json"] is None:
                 return None
             data = _safe_json_loads(row["config_json"], None)
-            if not isinstance(data, dict):
+            if not isinstance(data, dict) or not data:
                 return None
-            return AppConfig.model_validate(data)
+            return data
 
-    def save_profile_config(
+    def save_profile_config_overrides(
         self,
         profile_id: str,
-        config: AppConfig,
+        overrides: dict[str, Any] | None,
         *,
         updated_at: float | None = None,
     ) -> float:
+        """Persist a sparse override dict (or NULL when empty) for an existing profile."""
         ts = updated_at if updated_at is not None else time.time()
+        serialized = json.dumps(overrides) if overrides else None
         with self._lock:
             conn = self._connect()
             with conn:
@@ -608,11 +611,30 @@ class HearDB:
                     SET config_json = ?, updated_at = ?
                     WHERE profile_id = ?
                     """,
-                    (config.model_dump_json(), ts, profile_id),
+                    (serialized, ts, profile_id),
                 )
                 if cur.rowcount == 0:
                     raise ProfileNotFoundError(f"Profile '{profile_id}' not found.")
         return ts
+
+    def load_profile_config(self, profile_id: str) -> AppConfig | None:
+        data = self.load_profile_config_overrides(profile_id)
+        if data is None:
+            return None
+        return AppConfig.model_validate(data)
+
+    def save_profile_config(
+        self,
+        profile_id: str,
+        config: AppConfig,
+        *,
+        updated_at: float | None = None,
+    ) -> float:
+        return self.save_profile_config_overrides(
+            profile_id,
+            config.model_dump(),
+            updated_at=updated_at,
+        )
 
     def reset_profile_config(
         self,

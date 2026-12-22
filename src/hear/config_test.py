@@ -115,3 +115,67 @@ def test_config_manager_loads_bundled_default_when_path_is_none(tmp_path: Path) 
     missing_mgr = ConfigManager(tmp_path / "missing_config.yaml")
     missing_cfg = missing_mgr.get_default()
     assert missing_cfg == cfg
+
+
+def test_sparse_profile_overrides_inherit_future_default_updates(
+    tmp_path: Path, db_store: HearDB
+) -> None:
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(
+        "system_prompt: Default v1\n"
+        "gemini:\n"
+        "  model: gemini-helium\n"
+        "  tts_voice: Charon\n"
+        "triggers:\n"
+        "  min_distance_meters: 120\n"
+        "  max_silence_seconds: 200\n",
+        encoding="utf-8",
+    )
+
+    db_store.create_profile("elmo")
+    mgr = ConfigManager(cfg_path, store=db_store)
+
+    # Customize only user_profile and triggers.min_distance_meters
+    base = mgr.get("elmo")
+    customized = base.model_copy(
+        update={
+            "user_profile": "Lives in West Hampstead.",
+            "triggers": base.triggers.model_copy(update={"min_distance_meters": 160.0}),
+        }
+    )
+    mgr.save_for_profile("elmo", customized)
+
+    # Only the differing keys are persisted in SQLite
+    stored = db_store.load_profile_config_overrides("elmo")
+    assert stored == {
+        "user_profile": "Lives in West Hampstead.",
+        "triggers": {"min_distance_meters": 160.0},
+    }
+
+    # Update server default -> uncustomized fields flow through to profile:elmo automatically
+    cfg_path.write_text(
+        "system_prompt: Default v2\n"
+        "gemini:\n"
+        "  model: gemini-neon\n"
+        "  tts_voice: Puck\n"
+        "triggers:\n"
+        "  min_distance_meters: 120\n"
+        "  max_silence_seconds: 260\n",
+        encoding="utf-8",
+    )
+    os.utime(cfg_path, (time.time() + 5.0, time.time() + 5.0))
+
+    effective, has_custom = mgr.get_with_meta("elmo")
+    assert has_custom
+    assert effective.user_profile == "Lives in West Hampstead."
+    assert effective.triggers.min_distance_meters == 160.0
+    assert effective.system_prompt == "Default v2"
+    assert effective.gemini.model == "gemini-neon"
+    assert effective.gemini.tts_voice == "Puck"
+    assert effective.triggers.max_silence_seconds == 260.0
+
+    # Saving a config identical to the current default clears overrides completely
+    mgr.save_for_profile("elmo", mgr.get_default())
+    assert db_store.load_profile_config_overrides("elmo") is None
+    _, has_custom_after = mgr.get_with_meta("elmo")
+    assert not has_custom_after

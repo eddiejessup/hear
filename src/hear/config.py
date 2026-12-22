@@ -4,6 +4,7 @@ import importlib.resources
 import sqlite3
 import threading
 from pathlib import Path
+from typing import Any
 
 import yaml
 from pydantic import ValidationError
@@ -13,6 +14,38 @@ from hear.logging_utils import get_logger
 from hear.models.config import AppConfig
 
 logger = get_logger(__name__)
+
+
+def _diff_config_dicts(
+    default_map: dict[str, Any],
+    updated_map: dict[str, Any],
+) -> dict[str, Any]:
+    """Return a sparse dict containing only keys in `updated_map` that differ from `default_map`."""
+    diff: dict[str, Any] = {}
+    for key, new_val in updated_map.items():
+        def_val = default_map.get(key)
+        if isinstance(def_val, dict) and isinstance(new_val, dict):
+            nested = _diff_config_dicts(def_val, new_val)
+            if nested:
+                diff[key] = nested
+        elif new_val != def_val:
+            diff[key] = new_val
+    return diff
+
+
+def _merge_config_dicts(
+    base_map: dict[str, Any],
+    overrides_map: dict[str, Any],
+) -> dict[str, Any]:
+    """Deep-merge sparse `overrides_map` onto `base_map` without mutating either input."""
+    merged = dict(base_map)
+    for key, override_val in overrides_map.items():
+        base_val = merged.get(key)
+        if isinstance(base_val, dict) and isinstance(override_val, dict):
+            merged[key] = _merge_config_dicts(base_val, override_val)
+        else:
+            merged[key] = override_val
+    return merged
 
 
 def _load_bundled_default_config() -> AppConfig:
@@ -83,18 +116,20 @@ class ConfigManager:
 
     def get_with_meta(self, profile_id: str | None = None) -> tuple[AppConfig, bool]:
         """Return (effective_config, has_custom_config) for an optional profile."""
+        default_cfg = self.get_default()
         if profile_id and self._store is not None:
             try:
-                custom = self._store.load_profile_config(profile_id)
-                if custom is not None:
-                    return custom, True
+                overrides = self._store.load_profile_config_overrides(profile_id)
+                if overrides:
+                    merged = _merge_config_dicts(default_cfg.model_dump(), overrides)
+                    return AppConfig.model_validate(merged), True
             except (ValidationError, OSError, sqlite3.Error) as exc:
                 logger.warning(
                     "profile_config_load_failed",
                     profile_id=profile_id,
                     error=str(exc),
                 )
-        return self.get_default(), False
+        return default_cfg, False
 
     def get(self, profile_id: str | None = None) -> AppConfig:
         """Return the effective AppConfig for a profile (or server default if None)."""
@@ -102,10 +137,12 @@ class ConfigManager:
         return cfg
 
     def save_for_profile(self, profile_id: str, new_config: AppConfig) -> AppConfig:
-        """Persist a custom AppConfig snapshot for an explicit profile in SQLite."""
+        """Persist only fields differing from the server default for a profile in SQLite."""
         if self._store is None:
             raise RuntimeError("ConfigManager requires a HearDB store to save profile configs.")
-        self._store.save_profile_config(profile_id, new_config)
+        default_cfg = self.get_default()
+        diff = _diff_config_dicts(default_cfg.model_dump(), new_config.model_dump())
+        self._store.save_profile_config_overrides(profile_id, diff or None)
         return new_config
 
     def reset_for_profile(self, profile_id: str) -> AppConfig:
