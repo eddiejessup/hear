@@ -66,13 +66,15 @@ PROJECTION_MIN_SPEED_MPS = 0.7
 # Skip projection if the computed lookahead distance is smaller than this (meters)
 PROJECTION_MIN_DISTANCE_METERS = 12.0
 # Cap forward projection distance (meters) to avoid overshooting junctions/corners
-PROJECTION_MAX_DISTANCE_METERS = 35.0
+PROJECTION_MAX_DISTANCE_METERS = 55.0
 # Initial EMA seed for combined LLM + TTS generation latency (seconds)
 PROJECTION_DEFAULT_GEN_SECONDS = 18.0
-# Lower clamp on EMA lookahead window (seconds)
-PROJECTION_MIN_GEN_SECONDS = 10.0
-# Upper clamp on EMA lookahead window (seconds)
-PROJECTION_MAX_GEN_SECONDS = 25.0
+# Extra lead time (seconds) added to generation EMA so landmarks sit ahead during the opening line
+PROJECTION_OPENING_BUFFER_SECONDS = 4.0
+# Lower clamp on effective lookahead window (seconds)
+PROJECTION_MIN_GEN_SECONDS = 12.0
+# Upper clamp on effective lookahead window (seconds)
+PROJECTION_MAX_GEN_SECONDS = 34.0
 # Skip projection if instantaneous heading diverges from recent path by more than this (degrees)
 PROJECTION_MAX_TURN_DIFF_DEGREES = 45.0
 # Min distance between fixes (meters) to estimate recent walking path bearing
@@ -137,7 +139,7 @@ class ProjectedLocation:
     heading: float
     # Current walking speed at trigger time (m/s)
     speed_mps: float
-    # Clamped EMA generation time used for lookahead (seconds)
+    # Effective lookahead window used for projection, including opening buffer (seconds)
     lookahead_s: float
     # Reverse-geocoded address context at the projected point
     geo: GeoContext | None = None
@@ -408,10 +410,13 @@ class WalkSession:
                         return None
                     break
 
-        # Scale lookahead distance by clamped recent generation latency, capped to avoid overshoot.
+        # Scale lookahead by recent generation latency plus opening-line buffer, capped for corners.
         lookahead_s = max(
             PROJECTION_MIN_GEN_SECONDS,
-            min(PROJECTION_MAX_GEN_SECONDS, self._gen_latency_ema_s),
+            min(
+                PROJECTION_MAX_GEN_SECONDS,
+                self._gen_latency_ema_s + PROJECTION_OPENING_BUFFER_SECONDS,
+            ),
         )
         dist_m = min(PROJECTION_MAX_DISTANCE_METERS, speed * lookahead_s)
         if dist_m < PROJECTION_MIN_DISTANCE_METERS:
@@ -938,21 +943,27 @@ class WalkSession:
             f" | Speed: {speed_mps:.1f} m/s" if speed_mps is not None and speed_mps >= 0.3 else ""
         )
 
-        projected_line = ""
+        # Promote the projected spot to the primary target location when available;
+        # keep the actual trigger point as brief trailing context.
         if projected is not None:
-            proj_compass = compass_bearing_label(projected.heading)
-            proj_dir = f" {proj_compass.split()[0]}" if proj_compass else ""
-            proj_label = ""
-            if projected.geo is not None and projected.geo.short_label:
-                if projected.geo.short_label == geo.short_label:
-                    proj_label = " — same stretch"
-                else:
-                    proj_label = f" — {projected.geo.short_label}"
-            projected_line = (
-                f"Projected (~{projected.lookahead_s:.0f}s ahead): "
-                f"{projected.lat:.5f}, {projected.lon:.5f} "
-                f"(~{projected.distance_m:.0f}m{proj_dir}{proj_label})\n"
-            )
+            target_lat = projected.lat
+            target_lon = projected.lon
+            target_geo = projected.geo if projected.geo is not None else geo
+            coords_suffix = f" (projected ~{projected.lookahead_s:.0f}s ahead)"
+            if geo.short_label and geo.short_label != target_geo.short_label:
+                coming_from_line = (
+                    f"Coming from: {geo.short_label} (~{projected.distance_m:.0f}m behind)\n"
+                )
+            else:
+                coming_from_line = (
+                    f"Coming from: ~{projected.distance_m:.0f}m behind on the same stretch\n"
+                )
+        else:
+            target_lat = lat
+            target_lon = lon
+            target_geo = geo
+            coords_suffix = ""
+            coming_from_line = ""
 
         motion_parts = []
         if delta_meters is not None and elapsed_seconds is not None:
@@ -961,12 +972,16 @@ class WalkSession:
             motion_parts.append(f"trigger: {trigger_cause.format_label()}")
         motion_line = f"Motion: {' | '.join(motion_parts)}\n" if motion_parts else ""
 
+        coords_line = (
+            f"Coordinates: {target_lat:.5f}, {target_lon:.5f}"
+            f"{coords_suffix}{heading_str}{speed_str}\n"
+        )
         header = (
-            f"{format_location_trigger_header(geo.short_label)}\n"
-            f"Coordinates: {lat:.5f}, {lon:.5f}{heading_str}{speed_str}\n"
-            f"{projected_line}"
+            f"{format_location_trigger_header(target_geo.short_label)}\n"
+            f"{coords_line}"
+            f"{coming_from_line}"
             f"{motion_line}"
-            f"Full address context: {geo.full_address}\n\n"
+            f"Full address context: {target_geo.full_address}\n\n"
         )
 
         if len(lenses) == 1:
@@ -1065,13 +1080,20 @@ class WalkSession:
         candidate_lenses = lens_menu.candidates
         chosen_lens = candidate_lenses[0]
         message_id = uuid.uuid4().hex[:10]
-        location = MessageLocation(lat=lat, lon=lon, short_label=geo.short_label)
+        target_lat = projected.lat if projected is not None else lat
+        target_lon = projected.lon if projected is not None else lon
+        target_geo = projected.geo if projected is not None and projected.geo is not None else geo
+        target_location = MessageLocation(
+            lat=target_lat,
+            lon=target_lon,
+            short_label=target_geo.short_label,
+        )
         logger.debug(
             "narration_lenses_sampled",
             candidates=[lens.id for lens in candidate_lenses],
             current_lens=lens_menu.current_lens.id if lens_menu.current_lens else None,
             current_streak=lens_menu.current_streak,
-            location=geo.short_label,
+            location=target_geo.short_label,
         )
 
         def _extract_lens(raw_text: str) -> str:
@@ -1095,7 +1117,7 @@ class WalkSession:
                 id=message_id,
                 type="narration",
                 timestamp=time.time(),
-                location=location,
+                location=target_location,
                 lens=LensSummary(id=chosen_lens.id, name=chosen_lens.name),
                 reason=effective_cause.reason,
                 model=config.gemini.model,
@@ -1152,7 +1174,7 @@ class WalkSession:
             msg_type="narration",
             config=config,
             turn=turn,
-            location=location,
+            location=target_location,
             lens=LensSummary(id=chosen_lens.id, name=chosen_lens.name),
             reason=effective_cause.reason,
             message_id=message_id,
@@ -1167,18 +1189,30 @@ class WalkSession:
                 llm_latency_ms=turn.llm_latency_ms,
                 tts_latency_ms=turn.tts_latency_ms,
             )
+        projection_log_fields: dict[str, object] = {"projected": projected is not None}
+        if projected is not None:
+            projection_log_fields.update(
+                {
+                    "projected_distance_m": round(projected.distance_m, 1),
+                    "projected_lookahead_s": round(projected.lookahead_s, 1),
+                    "trigger_short_label": geo.short_label,
+                    "trigger_lat": round(lat, 5),
+                    "trigger_lon": round(lon, 5),
+                }
+            )
         await self._log_turn_completed(
             BackendEventType.NARRATION_COMPLETED,
             config=config,
             message=msg_record,
             turn=turn,
-            short_label=geo.short_label,
+            short_label=target_geo.short_label,
             device_id=device_id,
             reason=effective_cause.reason,
             reason_detail=effective_cause.detail,
             lens_id=chosen_lens.id,
-            lat=round(lat, 5),
-            lon=round(lon, 5),
+            lat=round(target_lat, 5),
+            lon=round(target_lon, 5),
+            **projection_log_fields,
         )
         return msg_record
 

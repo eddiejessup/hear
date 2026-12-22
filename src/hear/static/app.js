@@ -942,7 +942,7 @@ async function triggerNarration(reason = "manual", reasonDetail = null) {
         if (ev.phase) {
           patchSection("generation", { phase: ev.phase }, "narration_phase");
         }
-        updateShortLabelIfPresent(ev.short_label || ev.message?.location?.short_label);
+        updateShortLabelIfPresent(ev.short_label);
         if (ev.phase === "generating_audio" && ev.message && !previewCard) {
           const emptyEl = document.getElementById("emptyState");
           if (emptyEl) emptyEl.style.display = "none";
@@ -973,7 +973,6 @@ async function triggerNarration(reason = "manual", reasonDetail = null) {
     const data = result.data;
     const emptyEl = document.getElementById("emptyState");
     if (emptyEl) emptyEl.style.display = "none";
-    updateShortLabelIfPresent(data.message?.location?.short_label);
     patchSection("network", { status: NetworkState.OK, lastError: null }, "narration_ok");
     patchSection("trigger", { status: data.trigger_status, updatedAt: Date.now() }, "narration_ok");
     if (previewCard) {
@@ -1053,7 +1052,7 @@ async function sendChat(event) {
           if (ev.phase) {
             patchSection("generation", { phase: ev.phase }, "chat_phase");
           }
-          updateShortLabelIfPresent(ev.short_label || ev.message?.location?.short_label);
+          updateShortLabelIfPresent(ev.short_label);
           if (ev.phase === "generating_audio" && ev.message && !previewCard) {
             previewCard = appendMessageCard(ev.message, false, { audioPending: true });
           }

@@ -2,14 +2,17 @@ from __future__ import annotations
 
 import asyncio
 import time
+from pathlib import Path
 
 import pytest
 from fastapi import HTTPException
 
+from hear.db import HearDB
 from hear.models.config import AppConfig, GeminiConfig, LensConfig
 from hear.models.gemini import GeminiTextResult
 from hear.models.session import CurrentLocation, TriggerCause, TriggerLocation, TriggerReason
 from hear.session import (
+    ProjectedLocation,
     SessionManager,
     WalkSession,
     make_owner_id,
@@ -634,13 +637,36 @@ def test_projected_location_lookahead_turn_dampening_and_prompt_formatting() -> 
         device_id="phone",
     )
 
-    # Distance trigger while walking steadily north -> projects ~25m north
+    # Distance trigger while walking steadily north -> projects ~31m north (18s EMA + 4s buffer)
     proj = session.compute_projected_location(
         51.51418, -0.0885, 5.0, reason=TriggerReason.DISTANCE, device_id="phone"
     )
     assert proj is not None
-    assert 20.0 <= proj.distance_m <= 30.0
+    assert proj.lookahead_s == pytest.approx(22.0)
+    assert 29.0 <= proj.distance_m <= 33.0
     assert proj.lat > 51.51418
+
+    # High latency + brisk walk clamps lookahead at 34s and caps distance at 55m
+    session._gen_latency_ema_s = 35.0
+    session.update_device_location(
+        CurrentLocation(
+            lat=51.51420,
+            lon=-0.0885,
+            heading=5.0,
+            speed=2.0,
+            short_label="Brisk",
+            full_address="Brisk",
+            timestamp=now + 1.0,
+        ),
+        device_id="phone",
+    )
+    capped_proj = session.compute_projected_location(
+        51.51420, -0.0885, 5.0, reason=TriggerReason.DISTANCE, device_id="phone"
+    )
+    assert capped_proj is not None
+    assert capped_proj.lookahead_s == pytest.approx(34.0)
+    assert capped_proj.distance_m == pytest.approx(55.0)
+    session._gen_latency_ema_s = 18.0
 
     # Sharp turn (>45° disagreement between heading and recent path) -> skips projection
     assert (
@@ -670,8 +696,15 @@ def test_projected_location_lookahead_turn_dampening_and_prompt_formatting() -> 
         is None
     )
 
-    # Prompt includes speed and projected address line
-    geo = make_geo(short_label="41 Abbey Road, St. John's Wood")
+    # Prompt promotes projected spot to primary target and demotes trigger to Coming from
+    geo = make_geo(
+        short_label="41 Abbey Road, St. John's Wood",
+        full_address="41 Abbey Road, St. John's Wood, London, UK",
+    )
+    proj_geo = make_geo(
+        short_label="33 Abbey Road, St. John's Wood",
+        full_address="33 Abbey Road, St. John's Wood, London, UK",
+    )
     proj_with_geo = proj.__class__(
         lat=proj.lat,
         lon=proj.lon,
@@ -679,7 +712,7 @@ def test_projected_location_lookahead_turn_dampening_and_prompt_formatting() -> 
         heading=proj.heading,
         speed_mps=proj.speed_mps,
         lookahead_s=proj.lookahead_s,
-        geo=make_geo(short_label="33 Abbey Road, St. John's Wood"),
+        geo=proj_geo,
     )
     prompt = WalkSession.build_narration_prompt(
         lat=51.51418,
@@ -690,6 +723,96 @@ def test_projected_location_lookahead_turn_dampening_and_prompt_formatting() -> 
         speed_mps=1.4,
         projected=proj_with_geo,
     )
+    assert "[LOCATION TRIGGER — 33 Abbey Road, St. John's Wood]" in prompt
+    assert f"Coordinates: {proj.lat:.5f}, {proj.lon:.5f} (projected ~22s ahead)" in prompt
     assert "Speed: 1.4 m/s" in prompt
-    assert "Projected (~18s ahead):" in prompt
-    assert "33 Abbey Road, St. John's Wood" in prompt
+    assert "Coming from: 41 Abbey Road, St. John's Wood (~31m behind)" in prompt
+    assert "Full address context: 33 Abbey Road, St. John's Wood, London, UK" in prompt
+
+    # Same-stretch label collapses Coming from to a concise distance note
+    same_stretch_proj = proj.__class__(
+        lat=proj.lat,
+        lon=proj.lon,
+        distance_m=proj.distance_m,
+        heading=proj.heading,
+        speed_mps=proj.speed_mps,
+        lookahead_s=proj.lookahead_s,
+        geo=geo,
+    )
+    same_stretch_prompt = WalkSession.build_narration_prompt(
+        lat=51.51418,
+        lon=-0.0885,
+        heading=5.0,
+        geo=geo,
+        lenses=[LensConfig(id="arch", name="Arch", prompt="Arch")],
+        speed_mps=1.4,
+        projected=same_stretch_proj,
+    )
+    assert "Coming from: ~31m behind on the same stretch" in same_stretch_prompt
+
+
+def test_projected_narration_turn_splits_target_and_trigger_locations(tmp_path: Path) -> None:
+    store = HearDB(tmp_path / "hear.db")
+    fake_gemini = FakeGeminiClient(
+        [GeminiTextResult(text="Billy Fury Way narration.", search_queries=[], sources=[])]
+    )
+    session = WalkSession(owner_id="profile:elmo", store=store, gemini=fake_gemini)
+    cfg = AppConfig(lenses=[LensConfig(id="arch", name="Arch", prompt="Arch")])
+
+    trigger_geo = make_geo(short_label="Lithos Road, Hampstead")
+    target_geo = make_geo(short_label="Billy Fury Way, Hampstead")
+    projected = ProjectedLocation(
+        lat=51.54942,
+        lon=-0.18185,
+        distance_m=32.4,
+        heading=160.0,
+        speed_mps=1.4,
+        lookahead_s=22.0,
+        geo=target_geo,
+    )
+    phases: list[tuple[str, dict[str, object]]] = []
+
+    async def _on_phase(phase: str, payload: dict[str, object]) -> None:
+        phases.append((phase, payload))
+
+    msg = asyncio.run(
+        session.execute_narration_turn(
+            cfg,
+            lat=51.54970,
+            lon=-0.18200,
+            heading=160.0,
+            geo=trigger_geo,
+            trigger_cause=TriggerCause(reason=TriggerReason.DISTANCE, detail="125m >= 120m"),
+            on_phase=_on_phase,
+            projected=projected,
+        )
+    )
+
+    # Message card stores projected target location; last_trigger_location stays on actual GPS
+    assert msg.location is not None
+    assert msg.location.short_label == "Billy Fury Way, Hampstead"
+    assert msg.location.lat == pytest.approx(51.54942)
+    assert session.last_trigger_location is not None
+    assert session.last_trigger_location.short_label == "Lithos Road, Hampstead"
+    assert session.last_trigger_location.lat == pytest.approx(51.54970)
+
+    # Researching phase reports actual GPS label; generating_audio preview uses target card label
+    assert phases[0][0] == "researching"
+    assert phases[0][1]["short_label"] == "Lithos Road, Hampstead"
+    assert phases[1][0] == "generating_audio"
+    preview_msg = phases[1][1]["message"]
+    assert isinstance(preview_msg, dict)
+    assert preview_msg["location"]["short_label"] == "Billy Fury Way, Hampstead"
+
+    # NARRATION_COMPLETED event logs target + projection diagnostics
+    events = store.get_recent_events(session_id=session.session_id)
+    completed = [e for e in events if e["event_type"] == "narration_completed"]
+    assert len(completed) == 1
+    payload = completed[0]["payload"]
+    assert payload["projected"] is True
+    assert payload["short_label"] == "Billy Fury Way, Hampstead"
+    assert payload["trigger_short_label"] == "Lithos Road, Hampstead"
+    assert payload["projected_distance_m"] == pytest.approx(32.4)
+    assert payload["projected_lookahead_s"] == pytest.approx(22.0)
+    assert payload["trigger_lat"] == pytest.approx(51.54970)
+    assert payload["trigger_lon"] == pytest.approx(-0.18200)
