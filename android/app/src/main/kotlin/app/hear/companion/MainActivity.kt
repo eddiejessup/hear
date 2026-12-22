@@ -2,6 +2,7 @@ package app.hear.companion
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
@@ -242,7 +243,11 @@ class MainActivity : ComponentActivity() {
           }
           // Open external links (e.g., grounding sources) in the system browser so they
           // never run in a WebView with window.HearNative attached.
-          runCatching { startActivity(Intent(Intent.ACTION_VIEW, url)) }
+          try {
+            startActivity(Intent(Intent.ACTION_VIEW, url))
+          } catch (_: ActivityNotFoundException) {
+            // No external handler installed for this URI scheme.
+          }
           return true
         }
 

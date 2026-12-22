@@ -210,8 +210,10 @@ class WalkService : MediaSessionService() {
           session: MediaSession,
           controller: MediaSession.ControllerInfo,
         ): MediaSession.ConnectionResult = MediaSession.ConnectionResult
-          .AcceptedResultBuilder(session)
-          .setAvailablePlayerCommands(
+          .AcceptedResultBuilder()
+          .setAvailableSessionCommands(
+            MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS,
+          ).setAvailablePlayerCommands(
             MediaSession.ConnectionResult.DEFAULT_PLAYER_COMMANDS
               .buildUpon()
               .add(Player.COMMAND_PLAY_PAUSE)

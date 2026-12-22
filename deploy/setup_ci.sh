@@ -98,7 +98,7 @@ for ROLE in "${ROLES[@]}"; do
 done
 
 # 6. If a new key isn't explicitly requested and GCP_SA_KEY already exists on GitHub, skip key creation
-if [[ "${ROTATE_SA_KEY:-0}" == "1" ]] || ! gh secret list --repo "$GH_REPO" | grep -q "^GCP_SA_KEY"; then
+if [[ "${ROTATE_SA_KEY:-0}" == "1" ]] || ! grep -q "^GCP_SA_KEY" < <(gh secret list --repo "$GH_REPO"); then
   TMP_KEY_FILE="$(mktemp -t hear-gcp-sa-key.XXXXXX.json)"
   trap 'rm -f "$TMP_KEY_FILE"' EXIT
 

@@ -98,7 +98,7 @@ if [[ "${CI:-}" == "true" ]]; then
   "${PIP_AUDIT[@]}" --local --skip-editable
 else
   if ! PIP_AUDIT_OUT="$("${PIP_AUDIT[@]}" --local --skip-editable 2>&1)"; then
-    if echo "$PIP_AUDIT_OUT" | grep -qiE "ConnectionError|NewConnectionError|NameResolutionError|Failed to establish|SSLError|MaxRetryError|Temporary failure"; then
+    if grep -qiE "ConnectionError|NewConnectionError|NameResolutionError|Failed to establish|SSLError|MaxRetryError|Temporary failure" <<<"$PIP_AUDIT_OUT"; then
       echo "⚠ pip-audit skipped (offline / network unreachable)"
     else
       echo "$PIP_AUDIT_OUT" >&2
@@ -124,8 +124,8 @@ ANDROID_CHANGED=0
 if [[ "${1:-}" == "--android" ]]; then
   ANDROID_CHANGED=1
 elif [[ -d "android" ]] && command -v git >/dev/null 2>&1; then
-  if git diff --cached --name-only 2>/dev/null | grep -q '^android/' ||
-    git diff --name-only 2>/dev/null | grep -q '^android/'; then
+  if grep -q '^android/' < <(git diff --cached --name-only 2>/dev/null) ||
+    grep -q '^android/' < <(git diff --name-only 2>/dev/null); then
     ANDROID_CHANGED=1
   fi
 fi

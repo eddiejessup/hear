@@ -9,10 +9,10 @@ description = "Free-roaming location-aware historical walking companion powered 
 readme = "README.md"
 requires-python = ">=3.15"
 dependencies = [
-    "fastapi>=0.165.0",
-    "uvicorn>=0.55.0",
+    "fastapi>=0.168.4",
+    "uvicorn>=0.58.0",
     "httpx>=0.29.0",
-    "pyyaml>=6.0.4",
+    "pyyaml>=6.0.5",
     "pydantic>=2.14.4",
     "structlog>=26.1.0",
 ]
@@ -23,12 +23,12 @@ hear = "hear.app:main"
 [dependency-groups]
 dev = [
     "deptry>=0.25.1",
-    "httpx2>=2.16.2",
+    "httpx2>=2.18.1",
     "pip-audit>=2.10.1",
     "pytest>=9.2.0",
-    "ruff>=0.17.6",
-    "shellcheck-py>=0.11.0.1",
-    "ty>=0.0.113",
+    "ruff>=0.17.8",
+    "shellcheck-py>=0.12.0.1",
+    "ty>=1.5.0",
 ]
 
 [tool.hatch.build.targets.wheel]
